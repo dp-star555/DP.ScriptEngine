@@ -1005,7 +1005,7 @@ public sealed class EndlessProgram : ICSharpProgram
         Assert.True(result.TimedOut);
     }
 
-    private static string FindWorkerPath()
+    internal static string FindWorkerPath()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "DP.ScriptEngine.sln")))

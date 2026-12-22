@@ -25,8 +25,8 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
     /// <summary>脚本版本完成卸载时发生，供编译缓存同步移除旧产物。</summary>
     public event Action<string>? RevisionUnloaded;
 
-    /// <summary>获取指定脚本和修订的运行租约。</summary>
-    public ScriptExecutionLease Acquire(string scriptId, RoslynScriptCompilationArtifact artifact)
+    /// <summary>获取指定脚本和修订的运行租约；给出模块路径时从磁盘加载，供调试器查找符号。</summary>
+    public ScriptExecutionLease Acquire(string scriptId, RoslynScriptCompilationArtifact artifact, string? modulePath = null)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(ScriptRuntimeRegistry));
         if (string.IsNullOrWhiteSpace(scriptId)) throw new ArgumentException("脚本标识不能为空。", nameof(scriptId));
@@ -37,7 +37,7 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
             _insertionOrder.Enqueue(scriptId);
             Trim();
         }
-        return slot.Acquire(artifact);
+        return slot.Acquire(artifact, modulePath);
     }
 
     /// <summary>移除一个脚本的当前热版本；活动执行完成后再实际卸载。</summary>
@@ -79,7 +79,7 @@ internal sealed class ScriptRuntimeSlot
         _revisionUnloaded = revisionUnloaded;
     }
 
-    public ScriptExecutionLease Acquire(RoslynScriptCompilationArtifact artifact)
+    public ScriptExecutionLease Acquire(RoslynScriptCompilationArtifact artifact, string? modulePath)
     {
         List<LoadedScriptRevision>? unload = null;
         LoadedScriptRevision selected;
@@ -92,7 +92,7 @@ internal sealed class ScriptRuntimeSlot
             else
             {
                 // 先完整加载候选版本，加载失败时不会破坏仍可运行的当前版本。
-                var candidate = LoadedScriptRevision.Load(artifact);
+                var candidate = LoadedScriptRevision.Load(artifact, modulePath);
                 var previous = _current;
                 _current = candidate;
                 selected = candidate;
@@ -214,7 +214,7 @@ internal sealed class LoadedScriptRevision : IDisposable
     public int ActiveRuns { get; set; }
     public bool Retired { get; set; }
 
-    public static LoadedScriptRevision Load(RoslynScriptCompilationArtifact artifact)
+    public static LoadedScriptRevision Load(RoslynScriptCompilationArtifact artifact, string? modulePath)
     {
 #if NETFRAMEWORK
         // .NET Framework 的进程内兼容模式无法真正卸载程序集；完整隔离需要独立 Worker。
@@ -242,7 +242,9 @@ internal sealed class LoadedScriptRevision : IDisposable
                     !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), referenceName));
                 if (!alreadyLoaded) Assembly.LoadFrom(path);
             }
-            var assembly = Assembly.Load(artifact.AssemblyBytes, artifact.PdbBytes);
+            var assembly = modulePath is null
+                ? Assembly.Load(artifact.AssemblyBytes, artifact.PdbBytes)
+                : Assembly.LoadFile(modulePath);
             var programType = ResolveProgramType(assembly, artifact.EntryTypeName);
             return new LoadedScriptRevision(artifact.Revision, programType, resolver);
         }
@@ -255,9 +257,9 @@ internal sealed class LoadedScriptRevision : IDisposable
         var context = new CollectibleScriptLoadContext(artifact.RuntimeReferencePaths);
         try
         {
-            using var pe = new MemoryStream(artifact.AssemblyBytes, writable: false);
-            using var pdb = new MemoryStream(artifact.PdbBytes, writable: false);
-            var assembly = context.LoadFromStream(pe, pdb);
+            var assembly = modulePath is null
+                ? LoadFromMemory(context, artifact)
+                : context.LoadFromAssemblyPath(modulePath);
             var programType = ResolveProgramType(assembly, artifact.EntryTypeName);
             return new LoadedScriptRevision(artifact.Revision, programType, context);
         }
@@ -268,6 +270,15 @@ internal sealed class LoadedScriptRevision : IDisposable
         }
 #endif
     }
+
+#if !NETFRAMEWORK
+    private static Assembly LoadFromMemory(CollectibleScriptLoadContext context, RoslynScriptCompilationArtifact artifact)
+    {
+        using var pe = new MemoryStream(artifact.AssemblyBytes, writable: false);
+        using var pdb = new MemoryStream(artifact.PdbBytes, writable: false);
+        return context.LoadFromStream(pe, pdb);
+    }
+#endif
 
     public ICSharpProgram CreateProgram()
     {

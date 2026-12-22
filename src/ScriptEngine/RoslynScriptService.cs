@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using ScriptEngine.Compilation;
+using ScriptEngine.Debugging;
 using ScriptEngine.Language;
 using ScriptEngine.Runtime;
 
@@ -107,53 +108,28 @@ public sealed class RoslynScriptService : IDisposable
         CompileProgramAsync(source, environment).GetAwaiter().GetResult().Diagnostics;
 
     /// <summary>异步编译完整 C# 程序，成功时返回可执行产物。</summary>
-    public async Task<RoslynScriptCompilationResult> CompileProgramAsync(
+    public Task<RoslynScriptCompilationResult> CompileProgramAsync(
         string source,
         RoslynScriptEnvironment? environment = null,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        try
-        {
-            var snapshot = CreateSnapshot(environment);
-            return await _compiler.CompileAsync(source, snapshot, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            var revision = ScriptEnvironmentSnapshot.ComputeHash(source ?? string.Empty);
-            return new RoslynScriptCompilationResult(
-                revision,
-                null,
-                new[] { CreateEnvironmentDiagnostic(exception) });
-        }
+        return CompileFilesAsync(SingleFile(source), environment, null, cancellationToken);
     }
 
     /// <summary>异步编译多文件 C# 脚本项目，成功时返回统一可执行产物。</summary>
-    public async Task<RoslynScriptCompilationResult> CompileProjectAsync(
+    public Task<RoslynScriptCompilationResult> CompileProjectAsync(
         RoslynScriptProject project,
         RoslynScriptEnvironment? environment = null,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         if (project is null) throw new ArgumentNullException(nameof(project));
-        var files = project.GetValidatedFiles();
-        try
-        {
-            var snapshot = CreateSnapshot(environment);
-            return await _compiler.CompileProjectAsync(files, snapshot, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            var material = string.Join("\n", files.Select(file => file.FileName + "\n" + file.Source));
-            return new RoslynScriptCompilationResult(
-                ScriptEnvironmentSnapshot.ComputeHash(material),
-                null,
-                new[] { CreateEnvironmentDiagnostic(exception) });
-        }
+        return CompileFilesAsync(project.GetValidatedFiles(), environment, null, cancellationToken);
     }
 
     /// <summary>按稳定脚本标识编译并执行多文件项目。</summary>
-    public async Task<RoslynScriptExecutionResult> ExecuteProjectAsync(
+    public Task<RoslynScriptExecutionResult> ExecuteProjectAsync(
         string scriptId,
         RoslynScriptProject project,
         object? hostContext = null,
@@ -161,38 +137,24 @@ public sealed class RoslynScriptService : IDisposable
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(scriptId)) throw new ArgumentException("脚本标识不能为空。", nameof(scriptId));
-        var effectiveEnvironment = environment ?? _defaultEnvironment;
-        var compilation = await CompileProjectAsync(project, effectiveEnvironment, cancellationToken).ConfigureAwait(false);
-        return await ExecuteCompiledAsync(
-            scriptId,
-            compilation,
-            hostContext,
-            effectiveEnvironment,
-            cancellationToken).ConfigureAwait(false);
+        ThrowIfDisposed();
+        if (project is null) throw new ArgumentNullException(nameof(project));
+        return ExecuteFilesAsync(scriptId, project.GetValidatedFiles(), hostContext, environment, cancellationToken);
     }
 
     /// <summary>
     /// 执行匿名脚本。匿名脚本按修订缓存，无法表达“同一逻辑脚本被新版本替换”；
     /// 工作流节点应使用包含稳定脚本标识的重载。
     /// </summary>
-    public async Task<RoslynScriptExecutionResult> ExecuteAsync(
+    public Task<RoslynScriptExecutionResult> ExecuteAsync(
         string source,
         object? hostContext = null,
         RoslynScriptEnvironment? environment = null,
-        CancellationToken cancellationToken = default)
-    {
-        var compilation = await CompileProgramAsync(source, environment, cancellationToken).ConfigureAwait(false);
-        var scriptId = "anonymous:" + compilation.Revision;
-        return await ExecuteCompiledAsync(
-            scriptId,
-            compilation,
-            hostContext,
-            environment ?? _defaultEnvironment,
-            cancellationToken).ConfigureAwait(false);
-    }
+        CancellationToken cancellationToken = default) =>
+        ExecuteFilesAsync(null, SingleFile(source), hostContext, environment, cancellationToken);
 
     /// <summary>按稳定脚本标识执行程序；修订变化时会原子替换旧热版本。</summary>
-    public async Task<RoslynScriptExecutionResult> ExecuteAsync(
+    public Task<RoslynScriptExecutionResult> ExecuteAsync(
         string scriptId,
         string source,
         object? hostContext = null,
@@ -200,14 +162,7 @@ public sealed class RoslynScriptService : IDisposable
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(scriptId)) throw new ArgumentException("脚本标识不能为空。", nameof(scriptId));
-        var effectiveEnvironment = environment ?? _defaultEnvironment;
-        var compilation = await CompileProgramAsync(source, effectiveEnvironment, cancellationToken).ConfigureAwait(false);
-        return await ExecuteCompiledAsync(
-            scriptId,
-            compilation,
-            hostContext,
-            effectiveEnvironment,
-            cancellationToken).ConfigureAwait(false);
+        return ExecuteFilesAsync(scriptId, SingleFile(source), hostContext, environment, cancellationToken);
     }
 
     /// <summary>移除指定脚本的当前热版本；活动执行结束后再完成卸载。</summary>
@@ -510,24 +465,64 @@ public sealed class RoslynScriptService : IDisposable
         _analysisProvider.Clear();
     }
 
-    private async Task<RoslynScriptExecutionResult> ExecuteCompiledAsync(
-        string scriptId,
-        RoslynScriptCompilationResult compilation,
-        object? hostContext,
-        RoslynScriptEnvironment environment,
+    private static IReadOnlyList<RoslynScriptSourceFile> SingleFile(string? source) =>
+        new[] { new RoslynScriptSourceFile("Program.cs", source ?? string.Empty) };
+
+    private async Task<RoslynScriptCompilationResult> CompileFilesAsync(
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        RoslynScriptEnvironment? environment,
+        ScriptDebugTarget? debug,
         CancellationToken cancellationToken)
     {
+        try
+        {
+            var snapshot = CreateSnapshot(environment);
+            return await _compiler.CompileProjectAsync(files, snapshot, debug, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return new RoslynScriptCompilationResult(
+                ComputeSourceHash(files),
+                null,
+                new[] { CreateEnvironmentDiagnostic(exception) });
+        }
+    }
+
+    private static string ComputeSourceHash(IReadOnlyList<RoslynScriptSourceFile> files) =>
+        ScriptEnvironmentSnapshot.ComputeHash(string.Join("\n", files.Select(file => file.FileName + "\n" + file.Source)));
+
+    /// <summary>编译并执行；脚本标识为空表示匿名脚本，按修订占用运行槽。</summary>
+    private async Task<RoslynScriptExecutionResult> ExecuteFilesAsync(
+        string? scriptId,
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        object? hostContext,
+        RoslynScriptEnvironment? environment,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        environment ??= _defaultEnvironment;
+        var debug = RoslynScriptDebugging.Session is { } session
+            ? new ScriptDebugTarget(session, scriptId ?? "anonymous-" + ComputeSourceHash(files))
+            : null;
+        var compilation = await CompileFilesAsync(files, environment, debug, cancellationToken).ConfigureAwait(false);
         if (!compilation.Success || compilation.Artifact is null)
             return new RoslynScriptExecutionResult(null, compilation.Diagnostics, compilation.Revision);
 
-        using var lease = _runtimeRegistry.Acquire(scriptId, compilation.Artifact);
+        var published = debug?.Session.Publish(debug.ScriptId, files, compilation.Artifact);
+        var diagnostics = published?.Warning is { } warning
+            ? compilation.Diagnostics.Append(warning).ToArray()
+            : compilation.Diagnostics;
+        using var lease = _runtimeRegistry.Acquire(
+            scriptId ?? "anonymous:" + compilation.Revision,
+            compilation.Artifact,
+            published?.ModulePath);
         var program = lease.CreateProgram();
         var context = new CSharpProgramContext(
             hostContext,
             environment.Services,
             environment.Output ?? TextWriter.Null);
         var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
-        return new RoslynScriptExecutionResult(value, compilation.Diagnostics, compilation.Revision);
+        return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
     }
 
     private ScriptEnvironmentSnapshot CreateSnapshot(RoslynScriptEnvironment? environment)
