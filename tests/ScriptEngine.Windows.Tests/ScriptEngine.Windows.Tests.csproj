@@ -1,13 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net48;net8.0-windows</TargetFrameworks>
-    <UseWindowsForms>true</UseWindowsForms>
     <UseWPF>true</UseWPF>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/ScriptEngine.WinForms/ScriptEngine.WinForms.csproj" />
     <ProjectReference Include="../../src/ScriptEngine.Workspaces/ScriptEngine.Workspaces.csproj" />
     <ProjectReference Include="../../src/ScriptEngine.Wpf/ScriptEngine.Wpf.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

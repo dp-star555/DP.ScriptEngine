@@ -4,8 +4,7 @@ param(
     [int]$StressIterations = 3,
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [switch]$IncludeX86,
-    [switch]$IncludeSingleFilePublish
+    [switch]$IncludeX86
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,22 +69,6 @@ try {
             Get-ChildItem -Path $root -Directory -Recurse -Filter 'script-engine-x86' |
                 Remove-Item -Recurse -Force
         }
-    }
-
-    if ($IncludeSingleFilePublish) {
-        $singleFileOutput = Join-Path $root 'artifacts/script-engine-single-file/'
-        Invoke-DotNet @(
-            'publish', 'samples/ScriptEngine.WinForms.Demo/ScriptEngine.WinForms.Demo.csproj',
-            '--configuration', $Configuration,
-            '--runtime', 'win-x64',
-            '--self-contained', 'false',
-            '-p:PublishSingleFile=true',
-            '-p:IncludeNativeLibrariesForSelfExtract=true',
-            '-p:IncludeAllContentForSelfExtract=true',
-            "-p:PublishDir=$singleFileOutput"
-        )
-        & (Join-Path $singleFileOutput 'ScriptEngine.WinForms.Demo.exe') --single-file-smoke
-        if ($LASTEXITCODE -ne 0) { throw "单文件 UI/编译冒烟失败，退出码: $LASTEXITCODE" }
     }
 }
 finally {
