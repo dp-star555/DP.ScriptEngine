@@ -1,0 +1,108 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Runtime.CompilerServices;
+using ScriptEngine.Debugging;
+
+namespace ScriptEngine;
+
+/// <summary>脚本运行出错的源码位置。引擎原样抛出脚本异常，位置按异常对象用 <see cref="Find"/> 查询。</summary>
+/// <param name="SourceName">出错的脚本文件名，单文件脚本是 Program.cs。</param>
+/// <param name="Line">从 1 开始的行号。</param>
+/// <param name="Column">从 1 开始的列号。</param>
+/// <param name="EndLine">出错语句的结束行。</param>
+/// <param name="EndColumn">出错语句的结束列。</param>
+public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int Column, int EndLine, int EndColumn)
+{
+    // 按异常对象挂位置：异常被回收时一起消失，也不受 net48 的 Exception.Data 只收可序列化值的限制。
+    private static readonly ConditionalWeakTable<Exception, RoslynScriptErrorLocation> Known = new();
+
+    /// <summary>查询异常在脚本里的位置；宿主把脚本异常包了一层时沿内部异常查找，找不到返回 null。</summary>
+    public static RoslynScriptErrorLocation? Find(Exception? exception)
+    {
+        if (exception is null) return null;
+        if (Known.TryGetValue(exception, out var location)) return location;
+        if (exception is not AggregateException aggregate) return Find(exception.InnerException);
+        foreach (var inner in aggregate.InnerExceptions)
+            if (Find(inner) is { } found) return found;
+        return null;
+    }
+
+    /// <summary>在脚本程序集卸载前记下异常的位置；符号读不出来时按没有位置处理，不影响原异常。</summary>
+    internal static RoslynScriptErrorLocation? Capture(
+        Exception exception,
+        Assembly scriptAssembly,
+        byte[] pdb,
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        ScriptDebugTarget? debug)
+    {
+        // 脚本自己打开了 JIT 优化时，运行时给出的语句偏移不准；报错行号宁缺勿错。
+        if (scriptAssembly.GetCustomAttribute<DebuggableAttribute>()?.IsJITOptimizerDisabled != true) return null;
+        try
+        {
+            if (Locate(exception, scriptAssembly, pdb, files, debug) is not { } location) return null;
+            // 同一个异常对象被反复抛出时，以最后一次为准。
+            lock (Known)
+            {
+                Known.Remove(exception);
+                Known.Add(exception, location);
+            }
+            return location;
+        }
+        catch (Exception failure) when (failure is BadImageFormatException or InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static RoslynScriptErrorLocation? Locate(
+        Exception? exception,
+        Assembly scriptAssembly,
+        byte[] pdb,
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        ScriptDebugTarget? debug)
+    {
+        for (; exception is not null; exception = exception.InnerException)
+        {
+            foreach (var frame in new StackTrace(exception, fNeedFileInfo: false).GetFrames() ?? Array.Empty<StackFrame>())
+            {
+                if (frame?.GetMethod() is not { } method || method.Module.Assembly != scriptAssembly) continue;
+                if (ReadSequencePoint(pdb, method.MetadataToken, frame.GetILOffset(), files, debug) is { } location)
+                    return location;
+            }
+        }
+        return null;
+    }
+
+    private static unsafe RoslynScriptErrorLocation? ReadSequencePoint(
+        byte[] pdb,
+        int methodToken,
+        int offset,
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        ScriptDebugTarget? debug)
+    {
+        fixed (byte* start = pdb)
+        {
+            var reader = new MetadataReader(start, pdb.Length);
+            var method = (MethodDefinitionHandle)MetadataTokens.EntityHandle(methodToken);
+            var information = reader.GetMethodDebugInformation(method.ToDebugInformationHandle());
+            if (offset < 0 || information.SequencePointsBlob.IsNil) return null;
+            SequencePoint? nearest = null;
+            foreach (var point in information.GetSequencePoints())
+            {
+                if (point.Offset > offset) break;
+                if (!point.IsHidden) nearest = point;
+            }
+            if (nearest is not { } found) return null;
+            var path = reader.GetString(reader.GetDocument(found.Document).Name);
+            var file = files.FirstOrDefault(item => string.Equals(
+                debug is null ? item.FileName : debug.Session.GetSourcePath(debug.ScriptId, item.FileName),
+                path,
+                StringComparison.Ordinal));
+            return file is null
+                ? null
+                : new RoslynScriptErrorLocation(file.FileName, found.StartLine, found.StartColumn, found.EndLine, found.EndColumn);
+        }
+    }
+}

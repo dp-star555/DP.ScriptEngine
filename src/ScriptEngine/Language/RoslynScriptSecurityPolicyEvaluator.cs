@@ -73,7 +73,7 @@ internal static class RoslynScriptSecurityPolicyEvaluator
         }
     }
 
-    private static bool IsPrefix(string value, string prefix) =>
+    internal static bool IsPrefix(string value, string prefix) =>
         value.Equals(prefix, StringComparison.Ordinal)
         || value.StartsWith(prefix + ".", StringComparison.Ordinal);
 }
