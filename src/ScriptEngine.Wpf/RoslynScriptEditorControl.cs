@@ -26,6 +26,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private const double DefaultFontSize = 14;
     private readonly TextEditor _editor = new();
     private readonly ScriptDiagnosticOverviewBar _overview = new();
+    private readonly ScriptDebugBar _debugBar;
     private readonly ScriptHighlightColorizer _colorizer = new();
     private readonly ScriptDiagnosticRenderer _diagnosticRenderer;
     private readonly ScriptBraceRenderer _braceRenderer = new();
@@ -46,6 +47,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private ScriptEditorPalette _palette = ScriptEditorPalette.From(null, null);
     private RoslynScriptEnvironment _scriptEnvironment = new();
     private IRoslynScriptCompletionProvider? _completionProvider;
+    private Func<RoslynScriptDebugSource>? _debugSource;
     private RoslynScriptService _scriptService = new();
     private bool _ownsScriptService = true;
     private bool _autoCompletionEnabled = true;
@@ -79,7 +81,10 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.TextView.BackgroundRenderers.Add(_braceRenderer);
         _folding = FoldingManager.Install(_editor.TextArea);
 
+        _debugBar = new ScriptDebugBar(StartDebuggingAsync);
         var layout = new DockPanel();
+        DockPanel.SetDock(_debugBar, Dock.Top);
+        layout.Children.Add(_debugBar);
         DockPanel.SetDock(_overview, Dock.Right);
         layout.Children.Add(_overview);
         layout.Children.Add(_editor);
@@ -278,6 +283,19 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         }
     }
 
+    /// <summary>
+    /// 点“调试”时提供要调试的脚本：执行时使用的标识和源码。设置后编辑器顶部显示“调试 / 结束调试”，为空时不显示。
+    /// </summary>
+    public Func<RoslynScriptDebugSource>? DebugSource
+    {
+        get => _debugSource;
+        set
+        {
+            _debugSource = value;
+            _debugBar.Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+    }
+
     /// <summary>源码。设置时不触发 <see cref="TextChanged"/>。</summary>
     public string ScriptText
     {
@@ -390,7 +408,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     /// <summary>诊断对应的可用代码修复。</summary>
     public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(RoslynScriptDiagnostic diagnostic) =>
-        ScriptService.GetCodeActions(ScriptText, diagnostic);
+        ScriptService.GetCodeActions(ScriptText, diagnostic, ScriptEnvironment);
 
     /// <summary>应用代码修复（可撤销），光标放到修改内容之后。</summary>
     public void ApplyCodeAction(RoslynScriptCodeAction action)
@@ -726,6 +744,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _diagnosticRenderer.Palette = _palette;
         _braceRenderer.Palette = _palette;
         _overview.Palette = _palette;
+        _debugBar.ApplyPalette(_palette);
         _editor.Background = _palette.BackgroundBrush;
         _editor.Foreground = _palette.ForegroundBrush;
         _editor.LineNumbersForeground = _palette.LineNumber;
@@ -742,6 +761,9 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _overview.InvalidateVisual();
         _editor.TextArea.TextView.Redraw();
     }
+
+    private Task StartDebuggingAsync() =>
+        _debugSource is { } source ? RoslynScriptDebugging.StartAsync(source()) : Task.CompletedTask;
 
     private void OnDocumentChanged()
     {

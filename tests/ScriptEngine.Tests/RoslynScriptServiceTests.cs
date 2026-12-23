@@ -272,6 +272,79 @@ internal static class Helper
     }
 
     [Fact]
+    public async Task ReferencedDll_ProvidesDocumentationNamespacesAndUsingFix()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, "Vendor.Laser.dll");
+        CreateManagedAssembly(path, "Vendor.Laser", "namespace Vendor.Laser { public class LaserHead { public class Setting { } public void Fire(int power) { } } public class Pool<T> { } class Hidden { } }");
+        File.WriteAllText(Path.ChangeExtension(path, ".xml"), """
+<doc><members>
+<member name="T:Vendor.Laser.LaserHead"><summary>激光头。</summary></member>
+<member name="M:Vendor.Laser.LaserHead.Fire(System.Int32)"><summary>按 <paramref name="power"/> 让 <see cref="T:Vendor.Laser.LaserHead"/> 出光。</summary></member>
+</members></doc>
+""");
+        using var service = new RoslynScriptService();
+        var environment = new RoslynScriptEnvironment { ReferencePaths = new[] { path } };
+        async Task<IReadOnlyList<RoslynScriptCompletionItem>> Complete(string marked) => await service.GetCompletionsAsync(
+            marked.Replace("|", string.Empty), marked.IndexOf('|'), environment);
+
+        var member = Assert.Single(await Complete("using Vendor.Laser; class A { void M(LaserHead h) { h.Fire| } }"));
+        Assert.Contains("按 power 让 LaserHead 出光。", member.Description, StringComparison.Ordinal);
+
+        Assert.Equal(new[] { "Laser" }, (await Complete("using Vendor.|")).Select(item => item.InsertionText));
+        Assert.Equal(new[] { "Laser" }, (await Complete("using Vendor.L|;\nclass A { }")).Select(item => item.InsertionText));
+        var root = await Complete("using V|\nclass A { }");
+        Assert.Contains(root, item => item.InsertionText == "Vendor");
+        Assert.All(root, item => Assert.Equal(RoslynScriptCompletionKind.Namespace, item.Kind));
+        Assert.Contains(await Complete("using static Vendor.Laser.|;"), item => item.InsertionText == "LaserHead");
+        Assert.Contains(await Complete("using Head = Vendor.Laser.|;"), item => item.InsertionText == "LaserHead");
+        Assert.Contains(await Complete("class A { void M() { Vendor.Laser.| } }"), item => item.InsertionText == "LaserHead");
+        Assert.Equal(new[] { "Setting" }, (await Complete("class A { Vendor.Laser.LaserHead.| x; }")).Select(item => item.InsertionText));
+        Assert.Empty(await Complete("using Missing.|"));
+
+        foreach (var (type, expected) in new[] { ("LaserHead", 1), ("Pool<int>", 1), ("Hidden", 0), ("NoSuchType", 0) })
+        {
+            var source = $"class A {{ {type} x; }}";
+            var diagnostic = service.GetDiagnostics(source, environment).First(item => item.Id == "CS0246");
+            var actions = service.GetCodeActions(source, diagnostic, environment);
+            Assert.Equal(expected, actions.Count);
+            if (expected == 0) continue;
+            var fixedSource = RoslynScriptService.ApplyCodeAction(source, actions[0]);
+            Assert.StartsWith("using Vendor.Laser;", fixedSource, StringComparison.Ordinal);
+            Assert.DoesNotContain(service.GetDiagnostics(fixedSource, environment), item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        }
+    }
+
+    [Fact]
+    public async Task ReferencedDll_WithBrokenDocumentationStillCompletes()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, "ExternalMath.dll");
+        CreateManagedReference(path);
+        File.WriteAllText(Path.ChangeExtension(path, ".xml"), "<doc><members><member name=");
+        using var service = new RoslynScriptService();
+        const string source = "class A { int M() => ExternalMath.Dou }";
+
+        var items = await service.GetCompletionsAsync(source, source.IndexOf("Dou", StringComparison.Ordinal) + 3,
+            new RoslynScriptEnvironment { ReferencePaths = new[] { path } });
+
+        Assert.Equal("Double()", Assert.Single(items).InsertionText);
+    }
+
+    [Fact]
+    public void UsingFix_SkipsNamespacesDeniedByPolicy()
+    {
+        using var service = new RoslynScriptService();
+        const string source = "class A { FileStream x; }";
+        var restricted = new RoslynScriptEnvironment { Imports = Array.Empty<string>(), SecurityPolicy = RoslynScriptSecurityPolicy.Restricted };
+        var open = new RoslynScriptEnvironment { Imports = Array.Empty<string>() };
+        var diagnostic = service.GetDiagnostics(source, open).First(item => item.Id == "CS0246");
+
+        Assert.Contains(service.GetCodeActions(source, diagnostic, open), item => item.Title == "添加 using System.IO");
+        Assert.Empty(service.GetCodeActions(source, diagnostic, restricted));
+    }
+
+    [Fact]
     public void SyntacticHighlighting_DistinguishesXmlDocumentationTags()
     {
         const string source = "/// <summary>处理批次</summary>\npublic sealed class Demo { }";
@@ -1040,6 +1113,15 @@ public sealed class EndlessProgram : ICSharpProgram
         using var stream = File.Create(path);
         var emit = compilation.Emit(stream);
         Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics));
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public TemporaryDirectory() => Directory.CreateDirectory(Path);
+
+        public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ScriptEngineTests", Guid.NewGuid().ToString("N"));
+
+        public void Dispose() => Directory.Delete(Path, recursive: true);
     }
 
     public sealed class TestGlobals

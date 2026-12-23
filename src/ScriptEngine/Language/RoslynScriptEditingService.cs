@@ -154,7 +154,8 @@ internal sealed class RoslynScriptEditingService
     /// <summary>为常见编译器诊断生成局部、可逆且不依赖 Workspaces 的文本修复。</summary>
     public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(
         string source,
-        RoslynScriptDiagnostic diagnostic)
+        RoslynScriptDiagnostic diagnostic,
+        Func<string, IReadOnlyList<string>> findNamespaces)
     {
         if (diagnostic.Origin != RoslynScriptDiagnosticOrigin.UserSource
             || diagnostic.Start < 0
@@ -177,20 +178,20 @@ internal sealed class RoslynScriptEditingService
                 var identifier = diagnostic.Length > 0 && diagnostic.Start + diagnostic.Length <= source.Length
                     ? source.Substring(diagnostic.Start, diagnostic.Length)
                     : string.Empty;
-                if (!CommonTypeNamespaces.TryGetValue(identifier, out var namespaceName)
-                    || RoslynScriptService.GetUsings(source).Any(item =>
-                        string.Equals(item, namespaceName, StringComparison.Ordinal)
-                        || string.Equals(item, "global " + namespaceName, StringComparison.Ordinal)))
-                    return Array.Empty<RoslynScriptCodeAction>();
-                return new[]
-                {
-                    new RoslynScriptCodeAction(
-                        $"添加 using {namespaceName}",
+                // 泛型类型的诊断范围包含类型实参，例如 List<int>。
+                var generic = identifier.IndexOf('<');
+                if (generic > 0) identifier = identifier.Substring(0, generic).TrimEnd();
+                if (!SyntaxFacts.IsValidIdentifier(identifier)) return Array.Empty<RoslynScriptCodeAction>();
+                var usings = RoslynScriptService.GetUsings(source);
+                return findNamespaces(identifier)
+                    .Where(item => !usings.Contains(item) && !usings.Contains("global " + item))
+                    .Select(item => new RoslynScriptCodeAction(
+                        $"添加 using {item}",
                         0,
                         0,
-                        $"using {namespaceName};{Environment.NewLine}",
-                        diagnostic.Id)
-                };
+                        $"using {item};{Environment.NewLine}",
+                        diagnostic.Id))
+                    .ToArray();
             }
             case "CS8019":
             {
@@ -226,19 +227,6 @@ internal sealed class RoslynScriptEditingService
                 diagnostic.Id)
         };
     }
-
-    private static readonly IReadOnlyDictionary<string, string> CommonTypeNamespaces =
-        new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["List"] = "System.Collections.Generic",
-            ["Dictionary"] = "System.Collections.Generic",
-            ["HashSet"] = "System.Collections.Generic",
-            ["Task"] = "System.Threading.Tasks",
-            ["ValueTask"] = "System.Threading.Tasks",
-            ["CancellationToken"] = "System.Threading",
-            ["StringBuilder"] = "System.Text",
-            ["Regex"] = "System.Text.RegularExpressions"
-        };
 
     private SyntaxTree ParseTree(string source, CancellationToken cancellationToken)
     {
