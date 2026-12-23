@@ -38,7 +38,7 @@ internal sealed class RoslynScriptCompiler
             null,
             cancellationToken);
 
-    /// <summary>异步编译脚本项目；给出调试目标时生成 Debug 产物。</summary>
+    /// <summary>异步编译脚本项目；给出调试目标时生成供调试器使用的产物。</summary>
     public async Task<RoslynScriptCompilationResult> CompileProjectAsync(
         IReadOnlyList<RoslynScriptSourceFile> files,
         ScriptEnvironmentSnapshot environment,
@@ -48,7 +48,7 @@ internal sealed class RoslynScriptCompiler
         var revision = environment.ComputeProjectRevision(files);
         if (debug is not null)
             revision = ScriptEnvironmentSnapshot.ComputeHash(
-                revision + "\nOptimization=Debug\n" + debug.Session.GetSourceDirectory(debug.ScriptId));
+                revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId));
         if (_completedCache.TryGetValue(revision, out var cached)) return cached;
 
         var result = await Task.Run(
@@ -152,7 +152,7 @@ internal sealed class RoslynScriptCompiler
     }
 
     /// <summary>
-    /// 从已通过检查的编译派生 Debug 版本：用户源码换成磁盘绝对路径供断点匹配，并嵌入 PDB，磁盘文件缺失时仍能看到源码。
+    /// 从已通过检查的编译派生调试版本：用户源码换成磁盘绝对路径供断点匹配，并嵌入 PDB，磁盘文件缺失时仍能看到源码。
     /// </summary>
     private static (CSharpCompilation Compilation, IReadOnlyList<EmbeddedText> EmbeddedTexts) CreateDebugCompilation(
         CSharpCompilation compilation,
@@ -171,9 +171,7 @@ internal sealed class RoslynScriptCompiler
                 CSharpSyntaxTree.ParseText(text, RoslynCompilationFactory.ParseOptions, path, cancellationToken));
             embeddedTexts.Add(EmbeddedText.FromSource(path, text));
         }
-        return (compilation
-            .WithAssemblyName(assemblyName)
-            .WithOptions(compilation.Options.WithOptimizationLevel(OptimizationLevel.Debug)), embeddedTexts);
+        return (compilation.WithAssemblyName(assemblyName), embeddedTexts);
     }
 
     private void TrimCache()
@@ -315,7 +313,9 @@ internal static class RoslynCompilationFactory
             "ScriptEngine.Imports.g.cs");
         var options = new CSharpCompilationOptions(
             OutputKind.DynamicallyLinkedLibrary,
-            optimizationLevel: OptimizationLevel.Release,
+            // 优化后的代码报不准出错的语句。脚本以流程逻辑为主，用准确的行号换循环计算的速度；
+            // 计算量大的脚本可以自己写 [assembly: Debuggable(false, false)] 打开 JIT 优化。
+            optimizationLevel: OptimizationLevel.Debug,
             nullableContextOptions: NullableContextOptions.Enable,
             deterministic: true,
             allowUnsafe: false,

@@ -408,7 +408,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     /// <summary>诊断对应的可用代码修复。</summary>
     public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(RoslynScriptDiagnostic diagnostic) =>
-        ScriptService.GetCodeActions(ScriptText, diagnostic);
+        ScriptService.GetCodeActions(ScriptText, diagnostic, ScriptEnvironment);
 
     /// <summary>应用代码修复（可撤销），光标放到修改内容之后。</summary>
     public void ApplyCodeAction(RoslynScriptCodeAction action)

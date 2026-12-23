@@ -6,6 +6,7 @@ using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.CodeAnalysis;
+using ScriptEngine.Language;
 
 namespace ScriptEngine.Compilation;
 
@@ -162,7 +163,7 @@ internal sealed class ScriptEnvironmentSnapshot
     public string ComputeProjectRevision(IReadOnlyList<RoslynScriptSourceFile> files)
     {
         var material = new StringBuilder(
-            "RoslynScript-v3\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Release\n"
+            "RoslynScript-v4\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Debug\n"
             + Fingerprint);
         foreach (var file in files.OrderBy(item => item.FileName, StringComparer.OrdinalIgnoreCase))
         {
@@ -340,12 +341,19 @@ internal sealed class ScriptEnvironmentSnapshot
             ?? throw new InvalidOperationException($"无法读取脚本引用程序集名称：{reference.Path}");
         var created = new ReferenceMetadataCacheEntry(
             reference.Hash,
-            MetadataReference.CreateFromFile(reference.Path),
+            MetadataReference.CreateFromFile(reference.Path, documentation: FindDocumentation(reference.Path)),
             assemblyName);
         ReferenceMetadata[reference.Path] = created;
         ReferenceMetadataOrder.Enqueue(reference.Path);
         TrimCache(ReferenceMetadata, ReferenceMetadataOrder);
         return created;
+    }
+
+    /// <summary>DLL 旁边的同名 XML 注释文件，供补全和快速信息显示。</summary>
+    private static DocumentationProvider? FindDocumentation(string assemblyPath)
+    {
+        var path = Path.ChangeExtension(assemblyPath, ".xml");
+        return File.Exists(path) ? new XmlFileDocumentationProvider(path) : null;
     }
 
     private static void TrimCache<T>(

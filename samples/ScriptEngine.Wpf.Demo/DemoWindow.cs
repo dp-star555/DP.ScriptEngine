@@ -88,7 +88,16 @@ public sealed class DemoScript : ICSharpProgram
         }
         catch (Exception exception)
         {
-            _output.Text = exception.ToString();
+            if (_service.GetLastRuntimeError(ScriptId, _editor.ScriptText) is { } error)
+            {
+                _editor.ShowDiagnostics(new[] { error });
+                _editor.GoToLine(error.Line);
+                _output.Text = $"第 {error.Line} 行 {error.Id}: {error.Message}";
+            }
+            else
+            {
+                _output.Text = exception.ToString();
+            }
         }
         finally
         {

@@ -3,6 +3,7 @@ using System.Reflection;
 #if !NETFRAMEWORK
 using System.Runtime.Loader;
 #endif
+using ScriptEngine.Debugging;
 
 namespace ScriptEngine.Runtime;
 
@@ -40,6 +41,16 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
         return slot.Acquire(artifact, modulePath);
     }
 
+    /// <summary>记录脚本最近一次运行的错误；运行成功时传 null 清除。</summary>
+    public void SetLastError(string scriptId, ScriptRuntimeError? error)
+    {
+        if (_slots.TryGetValue(scriptId, out var slot)) slot.LastError = error;
+    }
+
+    /// <summary>脚本最近一次运行的错误；没有出错或脚本已移除时为 null。</summary>
+    public ScriptRuntimeError? GetLastError(string scriptId) =>
+        _slots.TryGetValue(scriptId, out var slot) ? slot.LastError : null;
+
     /// <summary>移除一个脚本的当前热版本；活动执行完成后再实际卸载。</summary>
     public void Remove(string scriptId)
     {
@@ -72,11 +83,19 @@ internal sealed class ScriptRuntimeSlot
     private readonly Action<string> _revisionUnloaded;
     private readonly List<LoadedScriptRevision> _retired = new();
     private LoadedScriptRevision? _current;
+    private volatile ScriptRuntimeError? _lastError;
 
     public ScriptRuntimeSlot(string scriptId, Action<string> revisionUnloaded)
     {
         _scriptId = scriptId;
         _revisionUnloaded = revisionUnloaded;
+    }
+
+    /// <summary>最近一次运行的错误，与运行槽同生命周期。</summary>
+    public ScriptRuntimeError? LastError
+    {
+        get => _lastError;
+        set => _lastError = value;
     }
 
     public ScriptExecutionLease Acquire(RoslynScriptCompilationArtifact artifact, string? modulePath)

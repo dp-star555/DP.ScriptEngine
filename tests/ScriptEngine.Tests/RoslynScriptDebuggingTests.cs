@@ -31,7 +31,7 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
 
         var assembly = await RunAsync(service, "script", Program("GetType().Assembly"));
 
-        Assert.False(IsDebugBuild(assembly));
+        Assert.False(IsDebugModule(assembly));
         Assert.Equal(string.Empty, assembly.Location);
         Assert.False(RoslynScriptDebugging.IsDebugging);
         Assert.Throws<InvalidOperationException>(() => RoslynScriptDebugging.WriteSource("script", "x"));
@@ -48,7 +48,7 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
 
         var assembly = await RunAsync(service, "流程A:节点1", source);
 
-        Assert.True(IsDebugBuild(assembly));
+        Assert.True(IsDebugModule(assembly));
         Assert.StartsWith(_root, assembly.Location, StringComparison.Ordinal);
         Assert.True((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0);
         using var symbols = MetadataReaderProvider.FromPortablePdbStream(File.OpenRead(Path.ChangeExtension(assembly.Location, ".pdb")));
@@ -66,14 +66,14 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
         using var first = new RoslynScriptService();
         using var second = new RoslynScriptService();
         var source = Program("GetType().Assembly");
-        Assert.False(IsDebugBuild(await RunAsync(first, "script", source)));
+        Assert.False(IsDebugModule(await RunAsync(first, "script", source)));
 
         RoslynScriptDebugging.Enable(_root);
-        Assert.True(IsDebugBuild(await RunAsync(first, "script", source)));
-        Assert.True(IsDebugBuild(await RunAsync(second, "other", source)));
+        Assert.True(IsDebugModule(await RunAsync(first, "script", source)));
+        Assert.True(IsDebugModule(await RunAsync(second, "other", source)));
 
         RoslynScriptDebugging.Disable();
-        Assert.False(IsDebugBuild(await RunAsync(first, "script", source)));
+        Assert.False(IsDebugModule(await RunAsync(first, "script", source)));
     }
 
     [Fact]
@@ -299,6 +299,6 @@ public sealed class DebugProgram : ICSharpProgram
     private static async Task<T> RunAsync<T>(RoslynScriptService service, string id, string source) =>
         Assert.IsAssignableFrom<T>((await service.ExecuteAsync(id, source)).ReturnValue);
 
-    private static bool IsDebugBuild(Assembly assembly) =>
-        assembly.GetCustomAttribute<DebuggableAttribute>()?.IsJITOptimizerDisabled == true;
+    private static bool IsDebugModule(Assembly assembly) =>
+        assembly.Location.Length > 0;
 }

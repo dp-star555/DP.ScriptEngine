@@ -277,12 +277,42 @@ public sealed class RoslynScriptService : IDisposable
         }
     }
 
-    /// <summary>根据 Roslyn 诊断生成无需 Workspaces 依赖的安全文本修复。</summary>
-    public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(string source, RoslynScriptDiagnostic diagnostic)
+    /// <summary>根据 Roslyn 诊断生成无需 Workspaces 依赖的安全文本修复；类型缺少 using 时在环境的全部引用里查找命名空间。</summary>
+    public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(
+        string source,
+        RoslynScriptDiagnostic diagnostic,
+        RoslynScriptEnvironment? environment = null)
     {
         ThrowIfDisposed();
         if (diagnostic is null) throw new ArgumentNullException(nameof(diagnostic));
-        return _editingService.GetCodeActions(source ?? string.Empty, diagnostic);
+        return _editingService.GetCodeActions(source ?? string.Empty, diagnostic, FindNamespaces);
+
+        IReadOnlyList<string> FindNamespaces(string typeName)
+        {
+            try
+            {
+                return ReferencedTypeIndex.FindNamespaces(CreateSnapshot(environment), typeName);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                                  or BadImageFormatException or InvalidOperationException)
+            {
+                // 引用本身有问题时诊断列表已经给出原因，这里只是没有可用的修复。
+                return Array.Empty<string>();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 脚本最近一次运行的错误，位置换算到给定源码上，可以直接交给编辑器显示和跳转。
+    /// 之后运行成功、脚本被移除，或出错的那一行已经改动时返回 null。
+    /// </summary>
+    /// <param name="scriptId">执行时使用的脚本标识。</param>
+    /// <param name="source">编辑器里的当前源码。</param>
+    public RoslynScriptDiagnostic? GetLastRuntimeError(string scriptId, string source)
+    {
+        ThrowIfDisposed();
+        if (scriptId is null) throw new ArgumentNullException(nameof(scriptId));
+        return _runtimeRegistry.GetLastError(scriptId)?.ToDiagnostic(source ?? string.Empty);
     }
 
     /// <summary>将代码修复应用到对应源码快照。</summary>
@@ -521,8 +551,20 @@ public sealed class RoslynScriptService : IDisposable
             hostContext,
             environment.Services,
             environment.Output ?? TextWriter.Null);
-        var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
-        return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
+        try
+        {
+            var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
+            if (scriptId is not null) _runtimeRegistry.SetLastError(scriptId, null);
+            return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            var location = RoslynScriptErrorLocation.Capture(
+                exception, program.GetType().Assembly, compilation.Artifact.PdbBytes, files, debug);
+            if (scriptId is not null)
+                _runtimeRegistry.SetLastError(scriptId, location is null ? null : new ScriptRuntimeError(exception, location, files));
+            throw;
+        }
     }
 
     private ScriptEnvironmentSnapshot CreateSnapshot(RoslynScriptEnvironment? environment)

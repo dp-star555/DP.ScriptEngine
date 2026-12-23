@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -285,25 +286,33 @@ internal sealed class RoslynScriptLanguageService
         var prefixStart = RoslynScriptService.GetCompletionStart(source, position);
         var prefix = source.Substring(prefixStart, position - prefixStart);
         var token = document.Root.FindToken(Math.Max(0, prefixStart - 1), findInsideTrivia: true);
-        var memberAccess = token.IsKind(SyntaxKind.DotToken)
-            ? token.Parent?.AncestorsAndSelf().OfType<MemberAccessExpressionSyntax>().FirstOrDefault()
+        var model = document.SemanticModel;
+        var usingDirective = token.Parent?.FirstAncestorOrSelf<UsingDirectiveSyntax>();
+        // 点号前面的部分：成员访问、命名空间限定名（using Vendor.Laser、Vendor.Laser.Device 变量）。
+        var qualifier = token.IsKind(SyntaxKind.DotToken)
+            ? token.Parent switch
+            {
+                MemberAccessExpressionSyntax access => access.Expression,
+                QualifiedNameSyntax name => name.Left,
+                _ => null
+            }
             : null;
-        IEnumerable<ISymbol> symbols;
-        if (memberAccess is not null)
-        {
-            var type = document.SemanticModel.GetTypeInfo(memberAccess.Expression, cancellationToken).Type;
-            symbols = type is null
-                ? Array.Empty<ISymbol>()
-                : document.SemanticModel.LookupSymbols(position, type, includeReducedExtensionMethods: true);
-        }
-        else
-        {
-            symbols = document.SemanticModel.LookupSymbols(position);
-        }
+        var symbols = qualifier is not null
+            ? LookupMembers(model, position, qualifier, token.Parent is QualifiedNameSyntax, cancellationToken)
+            : usingDirective is not null
+                ? model.LookupNamespacesAndTypes(position)
+                : model.LookupSymbols(position);
+        // 普通 using 只能写命名空间；using static 和别名后面可以是类型。
+        if (usingDirective is { Alias: null } && !usingDirective.StaticKeyword.IsKind(SyntaxKind.StaticKeyword))
+            symbols = symbols.Where(item => item is INamespaceSymbol).ToImmutableArray();
 
-        var keywordItems = memberAccess is null
-            ? KeywordCompletions.Where(item => RoslynScriptCompletionMatcher.GetScore(item.InsertionText, prefix) < int.MaxValue)
-            : Array.Empty<RoslynScriptCompletionItem>();
+        IEnumerable<RoslynScriptCompletionItem> keywordItems = KeywordCompletions;
+        if (qualifier is not null)
+            keywordItems = Array.Empty<RoslynScriptCompletionItem>();
+        else if (usingDirective is not null)
+            keywordItems = KeywordCompletions.Where(item => item.InsertionText == "static");
+        keywordItems = keywordItems.Where(item => RoslynScriptCompletionMatcher.GetScore(item.InsertionText, prefix) < int.MaxValue);
+        if (usingDirective is not null) contextItems = Array.Empty<RoslynScriptContextItem>();
         return symbols
             .Where(item => item.CanBeReferencedByName
                            && RoslynScriptCompletionMatcher.GetScore(item.Name, prefix) < int.MaxValue)
@@ -330,6 +339,24 @@ internal sealed class RoslynScriptLanguageService
             .ThenBy(item => item.SortText ?? item.DisplayText, StringComparer.OrdinalIgnoreCase)
             .Take(250)
             .ToArray();
+    }
+
+    /// <summary>点号后可用的符号：命名空间给出子命名空间和类型，类型名给出嵌套类型，表达式给出成员。</summary>
+    private static ImmutableArray<ISymbol> LookupMembers(
+        SemanticModel model,
+        int position,
+        ExpressionSyntax qualifier,
+        bool typesOnly,
+        CancellationToken cancellationToken)
+    {
+        var symbol = model.GetSymbolInfo(qualifier, cancellationToken).Symbol;
+        if (symbol is INamespaceSymbol || typesOnly)
+            return symbol is INamespaceOrTypeSymbol container
+                ? model.LookupNamespacesAndTypes(position, container)
+                : ImmutableArray<ISymbol>.Empty;
+        return model.GetTypeInfo(qualifier, cancellationToken).Type is { } type
+            ? model.LookupSymbols(position, type, includeReducedExtensionMethods: true)
+            : ImmutableArray<ISymbol>.Empty;
     }
 
     private static RoslynScriptDefinitionLocation? GetDefinition(
@@ -519,6 +546,15 @@ internal sealed class RoslynScriptLanguageService
         try
         {
             var root = XElement.Parse("<documentation>" + xml + "</documentation>");
+            // <paramref name="x"/>、<see cref="T:A.B"/> 没有正文，换成它们指的名字，否则句子会缺词。
+            foreach (var reference in root.Descendants().Where(item => item.IsEmpty).ToArray())
+            {
+                var name = (reference.Attribute("name") ?? reference.Attribute("langword") ?? reference.Attribute("cref"))?.Value;
+                if (name is null) continue;
+                var signature = name.IndexOf('(');
+                if (signature > 0) name = name.Substring(0, signature);
+                reference.Value = name.Substring(name.LastIndexOfAny(new[] { '.', ':' }) + 1);
+            }
             var summary = root.Descendants("summary").FirstOrDefault()?.Value
                           ?? root.Value;
             var normalized = string.Join(" ", summary

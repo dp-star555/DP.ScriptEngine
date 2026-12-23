@@ -243,8 +243,8 @@ public sealed record RoslynScriptCacheStatistics(
 public sealed class RoslynScriptServiceOptions
 {
     private int _analysisCacheCapacity = 12;
-    private int _compilationCacheCapacity = 32;
-    private int _runtimeSlotCapacity = 64;
+    private int _compilationCacheCapacity = 512;
+    private int _runtimeSlotCapacity = 512;
 
     /// <summary>诊断、补全、高亮等共享的 Roslyn 分析快照上限。</summary>
     public int AnalysisCacheCapacity
@@ -255,7 +255,7 @@ public sealed class RoslynScriptServiceOptions
             : throw new ArgumentOutOfRangeException(nameof(value));
     }
 
-    /// <summary>Emit 编译结果缓存上限。</summary>
+    /// <summary>Emit 编译结果缓存上限；应大于同时使用的脚本数量，否则超出的脚本每次执行都要重新编译。</summary>
     public int CompilationCacheCapacity
     {
         get => _compilationCacheCapacity;
@@ -303,7 +303,10 @@ public enum RoslynScriptDiagnosticOrigin
     GeneratedSource,
 
     /// <summary>没有具体源码位置的编译、引用或入口契约诊断。</summary>
-    Infrastructure
+    Infrastructure,
+
+    /// <summary>脚本运行时抛出的异常。</summary>
+    Runtime
 }
 
 /// <summary>脚本编译诊断。</summary>
