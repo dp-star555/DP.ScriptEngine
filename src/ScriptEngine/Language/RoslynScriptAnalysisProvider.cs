@@ -149,7 +149,6 @@ internal sealed class RoslynScriptAnalysisSnapshot
     public CSharpCompilation Compilation { get; }
     public IReadOnlyList<RoslynScriptAnalysisDocument> Documents { get; }
     public RoslynScriptAnalysisDocument PrimaryDocument => Documents[0];
-    public SyntaxTree UserTree => PrimaryDocument.Tree;
     public CompilationUnitSyntax Root => PrimaryDocument.Root;
     public SemanticModel SemanticModel => PrimaryDocument.SemanticModel;
 }

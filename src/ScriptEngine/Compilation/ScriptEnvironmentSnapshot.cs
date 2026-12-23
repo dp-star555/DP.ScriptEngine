@@ -153,12 +153,6 @@ internal sealed class ScriptEnvironmentSnapshot
             ComputeHash(material.ToString()));
     }
 
-    /// <summary>计算单文件源码和当前环境共同决定的脚本修订。</summary>
-    public string ComputeRevision(string source) => ComputeProjectRevision(new[]
-    {
-        new RoslynScriptSourceFile("Program.cs", source ?? string.Empty)
-    });
-
     /// <summary>计算多文件源码和当前环境共同决定的脚本修订。</summary>
     public string ComputeProjectRevision(IReadOnlyList<RoslynScriptSourceFile> files)
     {

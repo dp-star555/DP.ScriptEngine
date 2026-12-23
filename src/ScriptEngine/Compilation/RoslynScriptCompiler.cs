@@ -24,20 +24,6 @@ internal sealed class RoslynScriptCompiler
         _cacheCapacity = cacheCapacity;
     }
 
-    /// <summary>异步编译脚本。</summary>
-    /// <param name="source">完整 C# 程序源码。</param>
-    /// <param name="environment">不可变编译环境。</param>
-    /// <param name="cancellationToken">取消编译的令牌。</param>
-    /// <returns>结构化诊断和可选编译产物。</returns>
-    public Task<RoslynScriptCompilationResult> CompileAsync(
-        string source,
-        ScriptEnvironmentSnapshot environment,
-        CancellationToken cancellationToken) => CompileProjectAsync(
-            new[] { new RoslynScriptSourceFile("Program.cs", source ?? string.Empty) },
-            environment,
-            null,
-            cancellationToken);
-
     /// <summary>异步编译脚本项目；给出调试目标时生成供调试器使用的产物。</summary>
     public async Task<RoslynScriptCompilationResult> CompileProjectAsync(
         IReadOnlyList<RoslynScriptSourceFile> files,
