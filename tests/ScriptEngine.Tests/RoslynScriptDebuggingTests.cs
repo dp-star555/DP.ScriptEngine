@@ -224,6 +224,62 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
         Assert.Equal(string.Empty, release.ReturnValueText);
     }
 
+    [Fact]
+    public async Task Start_AttachedDebuggerOpensTheRequestedFile()
+    {
+        RoslynScriptDebugging.Enable(_root);
+        var project = new RoslynScriptProject
+        {
+            SourceFiles = new[] { new RoslynScriptSourceFile("Helper.cs", "class Helper { }"), new RoslynScriptSourceFile("Program.cs", Program("1")) }
+        };
+        string? opened = null;
+
+        var started = await RoslynScriptDebugging.StartAsync(
+            new RoslynScriptDebugSource("start", project), "program.cs", () => true, path => opened = path);
+
+        Assert.True(started);
+        Assert.True(RoslynScriptDebugging.IsEnabled);
+        Assert.Equal("Program.cs", Path.GetFileName(opened));
+        Assert.Equal(Program("1"), File.ReadAllText(opened!));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Start_CancelledOrFailedAttachRestoresTheSwitch(bool wasEnabled)
+    {
+        if (wasEnabled) RoslynScriptDebugging.Enable(_root);
+        var source = new RoslynScriptDebugSource("cancelled", Program("1"));
+
+        Assert.False(await RoslynScriptDebugging.StartAsync(source, null, () => false, _ => Assert.Fail("不应打开文件")));
+        Assert.Equal(wasEnabled, RoslynScriptDebugging.IsEnabled);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => RoslynScriptDebugging.StartAsync(source, null, () => throw new InvalidOperationException(), _ => { }));
+        Assert.Equal(wasEnabled, RoslynScriptDebugging.IsEnabled);
+    }
+
+    [Fact]
+    public void EnabledChanged_FiresOnlyWhenTheSwitchActuallyChanges()
+    {
+        var count = 0;
+        EventHandler handler = (_, _) => count++;
+        RoslynScriptDebugging.EnabledChanged += handler;
+        try
+        {
+            RoslynScriptDebugging.Disable();
+            RoslynScriptDebugging.Enable(_root);
+            RoslynScriptDebugging.Enable(_root);
+            RoslynScriptDebugging.Disable();
+            RoslynScriptDebugging.Disable();
+        }
+        finally
+        {
+            RoslynScriptDebugging.EnabledChanged -= handler;
+        }
+
+        Assert.Equal(2, count);
+    }
+
     private static string Program(string expression, string statement = "") => $$"""
 using ScriptEngine;
 

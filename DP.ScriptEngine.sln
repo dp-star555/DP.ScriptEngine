@@ -13,6 +13,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ScriptEngine.Worker", "src\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ScriptEngine.Workspaces", "src\ScriptEngine.Workspaces\ScriptEngine.Workspaces.csproj", "{D6039272-BEED-4B0A-9FD2-9A0F304A7B23}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ScriptEngine.Wpf.Demo", "samples\ScriptEngine.Wpf.Demo\ScriptEngine.Wpf.Demo.csproj", "{D6017D59-C720-4117-9469-D8786B9530FE}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ScriptEngine.Wpf", "src\ScriptEngine.Wpf\ScriptEngine.Wpf.csproj", "{0032B6A6-2760-40DB-BA1F-D66F54AFEF12}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
@@ -85,6 +87,18 @@ Global
 		{D6039272-BEED-4B0A-9FD2-9A0F304A7B23}.Release|x64.Build.0 = Release|Any CPU
 		{D6039272-BEED-4B0A-9FD2-9A0F304A7B23}.Release|x86.ActiveCfg = Release|Any CPU
 		{D6039272-BEED-4B0A-9FD2-9A0F304A7B23}.Release|x86.Build.0 = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|x64.Build.0 = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Debug|x86.Build.0 = Debug|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|x64.ActiveCfg = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|x64.Build.0 = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|x86.ActiveCfg = Release|Any CPU
+		{D6017D59-C720-4117-9469-D8786B9530FE}.Release|x86.Build.0 = Release|Any CPU
 		{0032B6A6-2760-40DB-BA1F-D66F54AFEF12}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{0032B6A6-2760-40DB-BA1F-D66F54AFEF12}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{0032B6A6-2760-40DB-BA1F-D66F54AFEF12}.Debug|x64.ActiveCfg = Debug|Any CPU
