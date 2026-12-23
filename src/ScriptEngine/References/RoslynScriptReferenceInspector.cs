@@ -47,13 +47,29 @@ public sealed class RoslynScriptReferenceInfo
 /// <summary>使用 PE 元数据检查脚本 DLL，整个过程不会把目标程序集加载到宿主进程。</summary>
 public static class RoslynScriptReferenceInspector
 {
+    /// <summary>引用的绝对路径；相对路径以程序所在目录为准，换电脑、换安装目录后仍然有效。</summary>
+    /// <param name="path">绝对路径，或相对于程序目录的路径。</param>
+    public static string GetFullPath(string path) =>
+        System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, path));
+
+    /// <summary>适合保存的路径：程序目录里的 DLL 换成相对路径，其他位置保持绝对路径。</summary>
+    /// <param name="path">绝对路径，或相对于程序目录的路径。</param>
+    public static string GetPortablePath(string path)
+    {
+        var fullPath = GetFullPath(path);
+        var root = System.IO.Path.GetFullPath(AppContext.BaseDirectory);
+        if (!root.EndsWith(System.IO.Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+            root += System.IO.Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? fullPath.Substring(root.Length) : fullPath;
+    }
+
     /// <summary>检查一个托管 DLL。</summary>
     /// <param name="path">DLL 文件路径。</param>
     /// <returns>可供引用管理 UI 展示和锁定的元数据。</returns>
     public static RoslynScriptReferenceInfo Inspect(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("DLL 路径不能为空。", nameof(path));
-        var fullPath = System.IO.Path.GetFullPath(path);
+        var fullPath = GetFullPath(path);
         if (!File.Exists(fullPath)) throw new FileNotFoundException($"脚本引用不存在：{fullPath}", fullPath);
 
         using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

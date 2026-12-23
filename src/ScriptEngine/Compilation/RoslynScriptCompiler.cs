@@ -81,50 +81,39 @@ internal sealed class RoslynScriptCompiler
 
         var assemblyName = "DynamicCSharpProgram_" + revision.Substring(0, 16);
         var analysis = _analysisProvider.GetProject(files, environment, cancellationToken);
-        var compilation = analysis.Compilation;
-        var compilationDiagnostics = RoslynDiagnosticMapper.Map(compilation.GetDiagnostics(cancellationToken))
-            .Concat(RoslynScriptSecurityPolicyEvaluator.Evaluate(
-                analysis,
-                environment.SecurityPolicy,
-                cancellationToken))
-            .ToArray();
-        if (compilationDiagnostics.Any(item => item.Severity == DiagnosticSeverity.Error))
-            return new RoslynScriptCompilationResult(revision, null, compilationDiagnostics);
+        var policyDiagnostics = RoslynScriptSecurityPolicyEvaluator.Evaluate(analysis, environment.SecurityPolicy, cancellationToken);
+        if (policyDiagnostics.Any(item => item.Severity == DiagnosticSeverity.Error))
+            return Failed(GetSourceDiagnostics());
 
-        var entryValidation = FindEntryType(compilation, cancellationToken);
+        var entryValidation = FindEntryType(analysis.Compilation, cancellationToken);
         if (entryValidation.Diagnostic is not null)
-            return new RoslynScriptCompilationResult(
-                revision,
-                null,
-                compilationDiagnostics.Concat(new[] { entryValidation.Diagnostic }).ToArray());
+        {
+            var sourceDiagnostics = GetSourceDiagnostics();
+            return Failed(sourceDiagnostics.Any(item => item.Severity == DiagnosticSeverity.Error)
+                ? sourceDiagnostics
+                : sourceDiagnostics.Append(entryValidation.Diagnostic));
+        }
 
-        IReadOnlyList<EmbeddedText>? embeddedTexts = null;
-        if (debug is not null)
-            (compilation, embeddedTexts) = CreateDebugCompilation(
-                compilation, analysis.Documents, assemblyName, debug, cancellationToken);
-
+        var (compilation, embeddedTexts, hidesWarnings) = debug is null
+            ? CreateGuardedCompilation(analysis, cancellationToken)
+            : CreateDebugCompilation(analysis, assemblyName, debug, cancellationToken);
         using var pe = new MemoryStream();
         using var pdb = new MemoryStream();
-        var emitOptions = new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb);
         var emit = compilation.Emit(
             peStream: pe,
             pdbStream: pdb,
-            options: emitOptions,
+            options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb),
             embeddedTexts: embeddedTexts,
             cancellationToken: cancellationToken);
+        // 生成时已经把整个脚本检查了一遍，没有问题就不再重复分析；有问题时到用户源码上取准确的位置。
         var emitDiagnostics = RoslynDiagnosticMapper.Map(emit.Diagnostics);
-        if (debug is not null)
-            emitDiagnostics = emitDiagnostics.Select(item => files.FirstOrDefault(file => string.Equals(
-                    debug.Session.GetSourcePath(debug.ScriptId, file.FileName), item.SourceName, StringComparison.Ordinal)) is { } file
-                ? item with { SourceName = file.FileName }
-                : item).ToArray();
-        var diagnostics = compilationDiagnostics
-            .Concat(emitDiagnostics)
-            .GroupBy(item => new { item.Id, item.Message, item.Start, item.Length, item.SourceName })
-            .Select(group => group.First())
-            .ToArray();
+        var diagnostics = emit.Success && emitDiagnostics.Count == 0 && !hidesWarnings
+            ? policyDiagnostics.ToArray()
+            : GetSourceDiagnostics();
         if (!emit.Success)
-            return new RoslynScriptCompilationResult(revision, null, diagnostics);
+            return Failed(diagnostics.Any(item => item.Severity == DiagnosticSeverity.Error)
+                ? diagnostics
+                : diagnostics.Concat(emitDiagnostics.Where(item => item.Severity == DiagnosticSeverity.Error)));
 
         var artifact = new RoslynScriptCompilationArtifact(
             revision,
@@ -135,20 +124,41 @@ internal sealed class RoslynScriptCompiler
             pdb.ToArray(),
             environment.RuntimeReferencePaths);
         return new RoslynScriptCompilationResult(revision, artifact, diagnostics);
+
+        RoslynScriptDiagnostic[] GetSourceDiagnostics() =>
+            analysis.GetDiagnostics(cancellationToken).Concat(policyDiagnostics).ToArray();
+
+        RoslynScriptCompilationResult Failed(IEnumerable<RoslynScriptDiagnostic> items) => new(revision, null, items.ToArray());
+    }
+
+    /// <summary>从已通过检查的编译派生执行版本：循环体里加上取消判断，死循环也能停下来。</summary>
+    private static (CSharpCompilation Compilation, IReadOnlyList<EmbeddedText>? EmbeddedTexts, bool HidesWarnings) CreateGuardedCompilation(
+        RoslynScriptAnalysisSnapshot analysis,
+        CancellationToken cancellationToken)
+    {
+        var compilation = analysis.Compilation;
+        var hidesWarnings = false;
+        foreach (var document in analysis.Documents)
+        {
+            if (LoopGuardedSource.Create(document.Tree, cancellationToken) is not { } guarded) continue;
+            compilation = compilation.ReplaceSyntaxTree(document.Tree, guarded.Tree);
+            hidesWarnings |= guarded.Source.HasEmptyLoop;
+        }
+        return (compilation, null, hidesWarnings);
     }
 
     /// <summary>
     /// 从已通过检查的编译派生调试版本：用户源码换成磁盘绝对路径供断点匹配，并嵌入 PDB，磁盘文件缺失时仍能看到源码。
     /// </summary>
-    private static (CSharpCompilation Compilation, IReadOnlyList<EmbeddedText> EmbeddedTexts) CreateDebugCompilation(
-        CSharpCompilation compilation,
-        IReadOnlyList<RoslynScriptAnalysisDocument> documents,
+    private static (CSharpCompilation Compilation, IReadOnlyList<EmbeddedText>? EmbeddedTexts, bool HidesWarnings) CreateDebugCompilation(
+        RoslynScriptAnalysisSnapshot analysis,
         string assemblyName,
         ScriptDebugTarget debug,
         CancellationToken cancellationToken)
     {
-        var embeddedTexts = new List<EmbeddedText>(documents.Count);
-        foreach (var document in documents)
+        var compilation = analysis.Compilation;
+        var embeddedTexts = new List<EmbeddedText>(analysis.Documents.Count);
+        foreach (var document in analysis.Documents)
         {
             var path = debug.Session.GetSourcePath(debug.ScriptId, document.FileName);
             var text = SourceText.From(document.Tree.GetText(cancellationToken).ToString(), Encoding.UTF8, SourceHashAlgorithm.Sha256);
@@ -157,7 +167,7 @@ internal sealed class RoslynScriptCompiler
                 CSharpSyntaxTree.ParseText(text, RoslynCompilationFactory.ParseOptions, path, cancellationToken));
             embeddedTexts.Add(EmbeddedText.FromSource(path, text));
         }
-        return (compilation.WithAssemblyName(assemblyName), embeddedTexts);
+        return (compilation.WithAssemblyName(assemblyName), embeddedTexts, false);
     }
 
     private void TrimCache()

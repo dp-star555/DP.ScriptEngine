@@ -40,10 +40,6 @@ internal sealed class ScriptCompletionPopup
         ScrollViewer.SetHorizontalScrollBarVisibility(_list, ScrollBarVisibility.Disabled);
         VirtualizingPanel.SetIsVirtualizing(_list, true);
         VirtualizingPanel.SetVirtualizationMode(_list, VirtualizationMode.Recycling);
-        var itemStyle = new Style(typeof(ListBoxItem));
-        itemStyle.Setters.Add(new Setter(UIElement.FocusableProperty, false));
-        itemStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(6, 2, 8, 2)));
-        _list.ItemContainerStyle = itemStyle;
         _list.SelectionChanged += (_, _) =>
         {
             ShowDetails();
@@ -170,7 +166,7 @@ internal sealed class ScriptCompletionPopup
     {
         var rows = _source
             .Select(item => (Item: item,
-                Score: RoslynScriptCompletionMatcher.GetScore(item.FilterText ?? item.DisplayText, filter),
+                Score: RoslynScriptCompletionMatcher.GetRank(item, filter),
                 Recent: _recent.TryGetValue(Identity(item), out var sequence) ? sequence : 0))
             .Where(entry => entry.Score < int.MaxValue)
             .OrderBy(entry => entry.Score)
@@ -211,10 +207,7 @@ internal sealed class ScriptCompletionPopup
         _detailsTitle.Foreground = palette.ForegroundBrush;
         _detailsKind.Foreground = palette.Muted;
         _detailsBody.Foreground = palette.ForegroundBrush;
-        _list.Resources[SystemColors.HighlightBrushKey] = palette.Selection;
-        _list.Resources[SystemColors.InactiveSelectionHighlightBrushKey] = palette.Selection;
-        _list.Resources[SystemColors.HighlightTextBrushKey] = palette.ForegroundBrush;
-        _list.Resources[SystemColors.InactiveSelectionHighlightTextBrushKey] = palette.ForegroundBrush;
+        _list.ItemContainerStyle = ScriptEditorStyles.ListItem(palette, new Thickness(8, 3, 8, 3), focusable: false);
     }
 
     private static DataTemplate CreateTemplate()

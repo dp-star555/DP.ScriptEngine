@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\ScriptEngine.Workspaces\ScriptEngine.Workspaces.csproj" />
     <ProjectReference Include="..\..\src\ScriptEngine.Wpf\ScriptEngine.Wpf.csproj" />
+    <ProjectReference Include="..\ScriptEngine.Samples.Laser\ScriptEngine.Samples.Laser.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />

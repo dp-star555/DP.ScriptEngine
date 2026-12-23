@@ -11,6 +11,9 @@
     <Nullable>enable</Nullable>
     <PackageId>DP.ScriptEngine.Wpf</PackageId>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ScriptEngine.Windows.Tests" />
+  </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
   </ItemGroup>

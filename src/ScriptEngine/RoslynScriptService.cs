@@ -22,6 +22,7 @@ public sealed class RoslynScriptService : IDisposable
     private readonly RoslynScriptEditingService _editingService = new();
     private readonly ScriptRuntimeRegistry _runtimeRegistry;
     private readonly ConditionalWeakTable<RoslynScriptEnvironment, StableEnvironmentSnapshotCache> _stableSnapshots = new();
+    private readonly TimeSpan _loopStopDelay;
     private bool _disposed;
 
     /// <summary>进程内共享的默认脚本服务，适合标准节点处理器复用热点脚本。</summary>
@@ -37,6 +38,39 @@ public sealed class RoslynScriptService : IDisposable
         _languageService = new RoslynScriptLanguageService(_analysisProvider);
         _runtimeRegistry = new ScriptRuntimeRegistry(effectiveOptions.RuntimeSlotCapacity);
         _runtimeRegistry.RevisionUnloaded += _compiler.RemoveCachedRevision;
+        _loopStopDelay = effectiveOptions.LoopStopDelay;
+    }
+
+    private static readonly Lazy<Task> WarmUpTask = new(() => Task.Run(WarmUpCoreAsync));
+
+    /// <summary>
+    /// 在后台提前加载编译器和平台引用，每个进程只做一次。进程里第一次编译或补全要 1 到 2 秒，
+    /// 宿主启动后调用一次，之后打开编辑器和第一次运行脚本就不用等。
+    /// </summary>
+    public static Task WarmUpAsync() => WarmUpTask.Value;
+
+    private static async Task WarmUpCoreAsync()
+    {
+        const string source = """
+            public sealed class WarmUp : ScriptEngine.ICSharpProgram
+            {
+                public async ValueTask<object?> ExecuteAsync(ScriptEngine.CSharpProgramContext context, CancellationToken cancellationToken)
+                {
+                    var values = new List<int> { 1 };
+                    foreach (var value in values) await Task.Delay(value, cancellationToken);
+                    return values.Count;
+                }
+            }
+            """;
+        using var service = new RoslynScriptService();
+        await service.CompileProgramAsync(source).ConfigureAwait(false);
+        service.GetSyntacticHighlightSpans(source);
+        service.GetFoldingSpans(source);
+        GetFormattingChanges(source);
+        await service.GetHighlightSpansAsync(source).ConfigureAwait(false);
+        await service.GetDiagnosticsAsync(source).ConfigureAwait(false);
+        await service.GetCompletionsAsync(source, source.IndexOf("values.Count", StringComparison.Ordinal) + 3).ConfigureAwait(false);
+        await service.GetCompletionsAsync(source, source.IndexOf("values.Count", StringComparison.Ordinal) + 7).ConfigureAwait(false);
     }
 
     /// <summary>同步获取源码诊断；UI 应优先使用 <see cref="GetDiagnosticsAsync"/>。</summary>
@@ -183,7 +217,7 @@ public sealed class RoslynScriptService : IDisposable
         var effectiveEnvironment = environment ?? _defaultEnvironment;
         try
         {
-            var snapshot = CreateSnapshot(effectiveEnvironment);
+            var snapshot = await Task.Run(() => CreateSnapshot(effectiveEnvironment), cancellationToken).ConfigureAwait(false);
             return await _languageService.GetCompletionsAsync(
                 source,
                 caretIndex,
@@ -250,6 +284,27 @@ public sealed class RoslynScriptService : IDisposable
         {
             System.Diagnostics.Debug.WriteLine($"脚本快速信息分析失败：{exception}");
             return null;
+        }
+    }
+
+    /// <summary>异步查找指定位置的变量、方法或类型在当前文件里的全部出现位置；只有一处时为空。</summary>
+    public async Task<IReadOnlyList<RoslynScriptTextSpan>> GetOccurrencesAsync(
+        string source,
+        int position,
+        RoslynScriptEnvironment? environment = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        try
+        {
+            var snapshot = await Task.Run(() => CreateSnapshot(environment), cancellationToken).ConfigureAwait(false);
+            return await _languageService.GetOccurrencesAsync(source ?? string.Empty, position, snapshot, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            System.Diagnostics.Debug.WriteLine($"脚本同名位置查找失败：{exception}");
+            return Array.Empty<RoslynScriptTextSpan>();
         }
     }
 
@@ -384,7 +439,7 @@ public sealed class RoslynScriptService : IDisposable
     }
 
     /// <summary>
-    /// 获取不依赖程序集元数据的即时语法高亮。该调用适合在 UI 线程首次显示和输入时执行，
+    /// 获取不依赖程序集元数据的即时语法高亮。该调用适合在 UI 线程首次显示时执行，
     /// 完整的类型、方法和属性颜色仍由 <see cref="GetHighlightSpansAsync"/> 在后台补充。
     /// </summary>
     public IReadOnlyList<RoslynScriptHighlightSpan> GetSyntacticHighlightSpans(
@@ -440,17 +495,12 @@ public sealed class RoslynScriptService : IDisposable
         return _editingService.GetIndentation(source, caretIndex, indentSize);
     }
 
-    /// <summary>使用 Roslyn 容错语法树格式化源码；存在语法错误时保留原文，避免破坏正在编辑的内容。</summary>
-    public static string FormatSource(string? source, int indentSize = 4, string? endOfLine = null)
-    {
-        var effectiveSource = source ?? string.Empty;
-        var root = CSharpSyntaxTree.ParseText(effectiveSource).GetCompilationUnitRoot();
-        if (root.ContainsDiagnostics) return effectiveSource;
-        return root.NormalizeWhitespace(
-            indentation: new string(' ', Math.Max(1, indentSize)),
-            eol: endOfLine ?? Environment.NewLine,
-            elasticTrivia: false).ToFullString();
-    }
+    /// <summary>按 Visual Studio 默认风格整理缩进和空格需要的修改；不增删换行，有语法错误时为空。</summary>
+    /// <param name="source">完整源码。</param>
+    /// <param name="indentSize">一级缩进的空格数。</param>
+    /// <returns>按位置排列、互不重叠的修改；已经整齐时为空。</returns>
+    public static IReadOnlyList<RoslynScriptTextChange> GetFormattingChanges(string? source, int indentSize = 4) =>
+        ScriptSourceFormatter.GetChanges(source ?? string.Empty, indentSize);
 
     /// <summary>读取源码中的 using 项；普通、static、别名和 global using 均会保留语义。</summary>
     public static IReadOnlyList<string> GetUsings(string? source) =>
@@ -551,13 +601,15 @@ public sealed class RoslynScriptService : IDisposable
             hostContext,
             environment.Services,
             environment.Output ?? TextWriter.Null);
+        using var loopGuard = ScriptLoopGuard.Enter(cancellationToken, _loopStopDelay);
         try
         {
             var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
             if (scriptId is not null) _runtimeRegistry.SetLastError(scriptId, null);
             return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (exception is not OperationCanceledException or ScriptLoopStoppedException
+                                             || !cancellationToken.IsCancellationRequested)
         {
             var location = RoslynScriptErrorLocation.Capture(
                 exception, program.GetType().Assembly, compilation.Artifact.PdbBytes, files, debug);

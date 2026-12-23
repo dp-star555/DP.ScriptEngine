@@ -48,7 +48,7 @@ internal sealed class ScriptDebugBar : Border
         foreach (var button in new[] { _start, _stop })
         {
             button.Foreground = palette.ForegroundBrush;
-            button.Style = CreateStyle(palette);
+            button.Style = ScriptEditorStyles.FlatButton(palette);
         }
     }
 
@@ -95,24 +95,5 @@ internal sealed class ScriptDebugBar : Border
         content.Children.Add(new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center });
         button.Content = content;
         return button;
-    }
-
-    private static Style CreateStyle(ScriptEditorPalette palette)
-    {
-        var frame = new FrameworkElementFactory(typeof(Border), "Frame");
-        frame.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-        frame.SetValue(Border.CornerRadiusProperty, new CornerRadius(3));
-        frame.SetValue(Border.PaddingProperty, new Thickness(8, 3, 8, 3));
-        frame.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
-        var template = new ControlTemplate(typeof(Button)) { VisualTree = frame };
-        var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hover.Setters.Add(new Setter(Border.BackgroundProperty, palette.BraceBackground, "Frame"));
-        var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-        disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "Frame"));
-        template.Triggers.Add(hover);
-        template.Triggers.Add(disabled);
-        var style = new Style(typeof(Button));
-        style.Setters.Add(new Setter(Control.TemplateProperty, template));
-        return style;
     }
 }

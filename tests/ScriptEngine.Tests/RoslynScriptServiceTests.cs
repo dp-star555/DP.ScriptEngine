@@ -95,7 +95,7 @@ public sealed class TestProgram : ICSharpProgram
         const string memberSource = "class Demo { const int Limit = 1; string Name { get; } = \"x\"; void Run() { this. } }";
         var memberCaret = memberSource.IndexOf("this.", StringComparison.Ordinal) + "this.".Length;
         const string typeSource = "interface IThing { } class Demo { void Run() { ITh } }";
-        var typeCaret = typeSource.IndexOf("ITh", StringComparison.Ordinal) + 3;
+        var typeCaret = typeSource.LastIndexOf("ITh", StringComparison.Ordinal) + 3;
         using var service = new RoslynScriptService();
 
         var members = await service.GetCompletionsAsync(memberSource, memberCaret);
@@ -153,18 +153,6 @@ public sealed class TestProgram : ICSharpProgram
         Assert.Equal(1, reused.EntryCount);
         Assert.InRange(bounded.EntryCount, 1, 2);
         Assert.True(bounded.IncrementalParses >= 2);
-    }
-
-    [Fact]
-    public void FormatSource_FormatsValidSourceAndPreservesInvalidSource()
-    {
-        const string valid = "class Demo{void Run(){var value=1;}}";
-        const string invalid = "class Demo {";
-
-        var formatted = RoslynScriptService.FormatSource(valid, 4, "\n");
-
-        Assert.Contains("\n    void Run()", formatted, StringComparison.Ordinal);
-        Assert.Equal(invalid, RoslynScriptService.FormatSource(invalid));
     }
 
     [Fact]

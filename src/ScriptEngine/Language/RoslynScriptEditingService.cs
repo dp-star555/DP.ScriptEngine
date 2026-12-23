@@ -185,12 +185,11 @@ internal sealed class RoslynScriptEditingService
                 var usings = RoslynScriptService.GetUsings(source);
                 return findNamespaces(identifier)
                     .Where(item => !usings.Contains(item) && !usings.Contains("global " + item))
-                    .Select(item => new RoslynScriptCodeAction(
-                        $"添加 using {item}",
-                        0,
-                        0,
-                        $"using {item};{Environment.NewLine}",
-                        diagnostic.Id))
+                    .Select(item =>
+                    {
+                        var edit = CreateUsingEdit(CSharpSyntaxTree.ParseText(source).GetCompilationUnitRoot(), source, item);
+                        return new RoslynScriptCodeAction($"添加 using {item}", edit.Start, 0, edit.NewText, diagnostic.Id);
+                    })
                     .ToArray();
             }
             case "CS8019":
@@ -226,6 +225,17 @@ internal sealed class RoslynScriptEditingService
                 text,
                 diagnostic.Id)
         };
+    }
+
+    /// <summary>添加 using 的文本修改：放在已有 using 之后，没有时放在第一行。</summary>
+    public static RoslynScriptTextChange CreateUsingEdit(CompilationUnitSyntax root, string source, string namespaceName)
+    {
+        var line = ScriptEditorInputBehavior.DetectLineEnding(source);
+        if (root.Usings.LastOrDefault() is not { } last) return new RoslynScriptTextChange(0, 0, $"using {namespaceName};{line}");
+        var end = last.FullSpan.End;
+        return end > 0 && source[end - 1] == '\n'
+            ? new RoslynScriptTextChange(end, 0, $"using {namespaceName};{line}")
+            : new RoslynScriptTextChange(last.Span.End, 0, $"{line}using {namespaceName};");
     }
 
     private SyntaxTree ParseTree(string source, CancellationToken cancellationToken)

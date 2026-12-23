@@ -115,7 +115,9 @@ internal sealed class ScriptEditorInputBehavior
             changes = new[] { new RoslynScriptTextChange(start, end - start, item.InsertionText) };
         }
         var newPosition = extendedSimpleSpan
-            ? start + item.InsertionText.Length + item.CaretOffset
+            // 前面同时加了 using 时，光标跟着往后移。
+            ? start + changes.Where(change => change.Start < start).Sum(change => change.NewText.Length - change.Length)
+                + item.InsertionText.Length + item.CaretOffset
             : item.NewCaretPosition ?? start + item.InsertionText.Length + item.CaretOffset;
         var finalLength = source.Length + changes.Sum(change => change.NewText.Length - change.Length);
         return new ScriptCompletionEdit(
@@ -191,7 +193,7 @@ internal sealed class ScriptEditorInputBehavior
     public static bool ShouldSkipClosingCharacter(string source, int caret, int selectionLength, char character) =>
         selectionLength == 0 && caret >= 0 && caret < source.Length && source[caret] == character;
 
-    private static string DetectLineEnding(string source)
+    internal static string DetectLineEnding(string source)
     {
         var lineFeed = source.IndexOf('\n');
         if (lineFeed < 0) return Environment.NewLine;

@@ -30,10 +30,15 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private readonly ScriptHighlightColorizer _colorizer = new();
     private readonly ScriptDiagnosticRenderer _diagnosticRenderer;
     private readonly ScriptBraceRenderer _braceRenderer = new();
+    private readonly ScriptMarkRenderer _occurrences;
+    private readonly ScriptMarkRenderer _matches;
+    private readonly ScriptStatusBar _statusBar = new();
+    private readonly ScriptFindBar _findBar;
     private readonly FoldingManager _folding;
     private readonly DispatcherTimer _highlightTimer = new() { Interval = TimeSpan.FromMilliseconds(220) };
-    private readonly DispatcherTimer _completionTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
+    private readonly DispatcherTimer _completionTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly DispatcherTimer _diagnosticTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
+    private readonly DispatcherTimer _occurrenceTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly ScriptCompletionPopup _completion = new();
     private readonly ScriptCallTip _callTip = new();
     private readonly ScriptEditorInputBehavior _input = new();
@@ -42,8 +47,9 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private CancellationTokenSource? _diagnosticCancellation;
     private CancellationTokenSource? _signatureCancellation;
     private CancellationTokenSource? _quickInfoCancellation;
-    private IReadOnlyList<RoslynScriptDiagnostic> _diagnostics = Array.Empty<RoslynScriptDiagnostic>();
-    private ScriptFindReplaceWindow? _findWindow;
+    private CancellationTokenSource? _occurrenceCancellation;
+    // 没有具体代码位置的错误（引用缺失、入口不对等），只出现在错误列表里。
+    private IReadOnlyList<RoslynScriptDiagnostic> _generalDiagnostics = Array.Empty<RoslynScriptDiagnostic>();
     private ScriptEditorPalette _palette = ScriptEditorPalette.From(null, null);
     private RoslynScriptEnvironment _scriptEnvironment = new();
     private IRoslynScriptCompletionProvider? _completionProvider;
@@ -56,6 +62,12 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private bool _settingText;
     private bool _insertingPair;
     private bool _disposed;
+    private bool _syntaxScheduled;
+    private bool _syntaxRunning;
+    private bool _runtimeErrorTouched;
+    private bool _warmedUp;
+    private int _textVersion;
+    private int _diagnosedLineCount;
     private int _zoom;
 
     /// <summary>创建编辑器。</summary>
@@ -77,28 +89,48 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.TextView.LineTransformers.Add(_colorizer);
         _colorizer.Attach(_editor.Document);
         _diagnosticRenderer = new ScriptDiagnosticRenderer(_editor.Document);
+        _occurrences = new ScriptMarkRenderer(_editor.Document, palette => palette.Occurrence);
+        _matches = new ScriptMarkRenderer(_editor.Document, palette => palette.Match);
+        _editor.TextArea.TextView.BackgroundRenderers.Add(_occurrences);
+        _editor.TextArea.TextView.BackgroundRenderers.Add(_matches);
         _editor.TextArea.TextView.BackgroundRenderers.Add(_diagnosticRenderer);
         _editor.TextArea.TextView.BackgroundRenderers.Add(_braceRenderer);
         _folding = FoldingManager.Install(_editor.TextArea);
 
+        // 行号左侧留白，行号和折叠标记之间不要自带的虚线。
+        foreach (var margin in _editor.TextArea.LeftMargins)
+        {
+            if (margin is LineNumberMargin numbers) numbers.Margin = new Thickness(12, 0, 6, 0);
+            else if (margin is System.Windows.Shapes.Line line) line.Visibility = Visibility.Collapsed;
+        }
+
         _debugBar = new ScriptDebugBar(StartDebuggingAsync);
+        _findBar = new ScriptFindBar(this);
         var layout = new DockPanel();
         DockPanel.SetDock(_debugBar, Dock.Top);
         layout.Children.Add(_debugBar);
         DockPanel.SetDock(_overview, Dock.Right);
+        DockPanel.SetDock(_statusBar, Dock.Bottom);
+        layout.Children.Add(_statusBar);
         layout.Children.Add(_overview);
-        layout.Children.Add(_editor);
+        var code = new Grid();
+        code.Children.Add(_editor);
+        code.Children.Add(_findBar);
+        layout.Children.Add(code);
         Content = layout;
 
         _overview.LineRequested += (_, line) => NavigateToLine(line);
+        _statusBar.DiagnosticRequested += (_, diagnostic) => NavigateToDiagnostic(diagnostic);
         _completion.ItemAccepted += (_, item) => CommitCompletion(item);
         _highlightTimer.Tick += async (_, _) =>
         {
             _highlightTimer.Stop();
             try
             {
-                ApplyFolding();
+                _findBar.Search(reveal: false);
+                await UpdateFoldingAsync();
                 await HighlightAsync();
+                WarmUp();
             }
             catch (OperationCanceledException)
             {
@@ -119,6 +151,17 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             _diagnosticTimer.Stop();
             _ = AnalyzeDiagnosticsAsync();
         };
+        _occurrenceTimer.Tick += (_, _) =>
+        {
+            _occurrenceTimer.Stop();
+            _ = MarkOccurrencesAsync();
+        };
+        _editor.Document.Changing += (_, e) => _runtimeErrorTouched |= _diagnosticRenderer.TouchesRuntimeError(e.Offset, e.RemovalLength);
+        _editor.Document.Changed += (_, e) =>
+        {
+            _textVersion++;
+            if (!_settingText) _colorizer.Shift(e.Offset, e.RemovalLength, e.InsertionLength, e.InsertedText.IndexOf('\n', 0, e.InsertionLength) >= 0);
+        };
         _editor.Document.TextChanged += (_, _) => OnDocumentChanged();
         _editor.Document.UndoStack.PropertyChanged += (_, e) =>
         {
@@ -127,7 +170,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.TextEntering += OnTextEntering;
         _editor.TextArea.TextEntered += OnTextEntered;
         _editor.TextArea.PreviewKeyDown += OnPreviewKeyDown;
-        _editor.TextArea.Caret.PositionChanged += (_, _) => UpdateBraceHighlighting();
+        _editor.TextArea.Caret.PositionChanged += (_, _) => OnCaretMoved();
         _editor.TextArea.PreviewMouseDown += (_, _) => ClearCompletionState();
         _editor.TextArea.LostKeyboardFocus += (_, e) =>
         {
@@ -296,7 +339,14 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         }
     }
 
-    /// <summary>源码。设置时不触发 <see cref="TextChanged"/>。</summary>
+    /// <summary>是否显示底部状态条（错误数量和列表、光标位置），默认显示。</summary>
+    public bool ShowStatusBar
+    {
+        get => _statusBar.Visibility == Visibility.Visible;
+        set => _statusBar.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>源码。设置时光标回到开头，不触发 <see cref="TextChanged"/>。</summary>
     public string ScriptText
     {
         get => _editor.Document.Text;
@@ -310,8 +360,13 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             _settingText = true;
             try { _editor.Document.Text = value; }
             finally { _settingText = false; }
-            ApplySyntacticHighlighting();
-            ApplyFolding();
+            _editor.CaretOffset = 0;
+            // 换了一份源码，上一份的错误不再适用。
+            SetDiagnostics(Array.Empty<RoslynScriptDiagnostic>());
+            _colorizer.SetSyntax(ScriptService.GetSyntacticHighlightSpans(value), TextLength);
+            _editor.TextArea.TextView.Redraw();
+            ApplyFolding(ScriptService.GetFoldingSpans(value));
+            OnCaretMoved();
             ScheduleHighlight();
             ScheduleDiagnostics();
         }
@@ -410,14 +465,13 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     public IReadOnlyList<RoslynScriptCodeAction> GetCodeActions(RoslynScriptDiagnostic diagnostic) =>
         ScriptService.GetCodeActions(ScriptText, diagnostic, ScriptEnvironment);
 
-    /// <summary>应用代码修复（可撤销），光标放到修改内容之后。</summary>
+    /// <summary>应用代码修复（可撤销），光标留在原来的代码处。</summary>
     public void ApplyCodeAction(RoslynScriptCodeAction action)
     {
         if (action is null) throw new ArgumentNullException(nameof(action));
         if (action.Start < 0 || action.Length < 0 || action.Start + action.Length > TextLength)
             throw new ArgumentOutOfRangeException(nameof(action), "Code action range is outside the document.");
         _editor.Document.Replace(action.Start, action.Length, action.Replacement);
-        _editor.CaretOffset = Math.Min(action.Start + action.Replacement.Length, TextLength);
     }
 
     public IReadOnlyList<RoslynScriptDiagnostic> GetDiagnostics() => ScriptService.GetDiagnostics(ScriptText, ScriptEnvironment);
@@ -496,68 +550,61 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     /// <summary>跳转到从 1 开始的行。</summary>
     public void GoToLine(int lineNumber) => NavigateToLine(Clamp(lineNumber - 1, 0, _editor.Document.LineCount - 1));
 
-    /// <summary>显示非模态查找 / 替换窗口。</summary>
-    public void ShowFindReplace(bool showReplace = false)
+    /// <summary>在编辑器右上角打开查找 / 替换。</summary>
+    public void ShowFindReplace(bool showReplace = false) => _findBar.Open(showReplace);
+
+    /// <summary>查找下一个（或上一个）匹配并选中。</summary>
+    public bool FindNext(string text, bool matchCase = false, bool wholeWord = false, bool wrap = true, bool forward = true)
     {
-        if (_findWindow is null)
-        {
-            _findWindow = new ScriptFindReplaceWindow(this);
-            _findWindow.Closed += (_, _) => _findWindow = null;
-        }
-        _findWindow.Activate(showReplace);
+        var matches = FindAll(text, matchCase, wholeWord);
+        var start = _editor.SelectionStart;
+        var end = start + _editor.SelectionLength;
+        var found = forward
+            ? matches.FirstOrDefault(item => item.Start >= end) ?? (wrap ? matches.FirstOrDefault() : null)
+            : matches.LastOrDefault(item => item.Start + item.Length <= start) ?? (wrap ? matches.LastOrDefault() : null);
+        if (found is null) return false;
+        Select(found.Start, found.Length);
+        return true;
     }
 
-    /// <summary>从选区末尾查找下一个匹配并选中。</summary>
-    public bool FindNext(string text, bool matchCase = false, bool wholeWord = false, bool wrap = true)
+    /// <summary>查找全部匹配的位置，按先后排列。</summary>
+    public IReadOnlyList<RoslynScriptTextSpan> FindAll(string text, bool matchCase = false, bool wholeWord = false)
     {
-        if (string.IsNullOrEmpty(text)) return false;
+        var matches = new List<RoslynScriptTextSpan>();
+        if (string.IsNullOrEmpty(text)) return matches;
         var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         var source = ScriptText;
-        var found = FindText(source, text, _editor.SelectionStart + _editor.SelectionLength, comparison, wholeWord);
-        if (found < 0 && wrap) found = FindText(source, text, 0, comparison, wholeWord);
-        if (found < 0) return false;
-        Select(found, text.Length);
-        return true;
+        for (var found = FindText(source, text, 0, comparison, wholeWord); found >= 0; found = FindText(source, text, found + text.Length, comparison, wholeWord))
+            matches.Add(new RoslynScriptTextSpan(found, text.Length));
+        return matches;
     }
 
     /// <summary>替换全文匹配项（一次撤销），返回替换次数。</summary>
     public int ReplaceAll(string searchText, string replacement, bool matchCase = false, bool wholeWord = false)
     {
-        if (string.IsNullOrEmpty(searchText)) return 0;
-        var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        var source = ScriptText;
-        var matches = new List<int>();
-        var offset = 0;
-        while (offset <= source.Length - searchText.Length)
-        {
-            var found = FindText(source, searchText, offset, comparison, wholeWord);
-            if (found < 0) break;
-            matches.Add(found);
-            offset = found + searchText.Length;
-        }
-        if (matches.Count == 0) return 0;
-        var document = _editor.Document;
-        document.BeginUpdate();
-        try
-        {
-            for (var index = matches.Count - 1; index >= 0; index--) document.Replace(matches[index], searchText.Length, replacement ?? string.Empty);
-        }
-        finally
-        {
-            document.EndUpdate();
-        }
+        var matches = FindAll(searchText, matchCase, wholeWord);
+        ApplyChanges(matches.Select(item => new RoslynScriptTextChange(item.Start, item.Length, replacement ?? string.Empty)));
         return matches.Count;
     }
 
-    /// <summary>用 Roslyn 容错语法树格式化文档（一次撤销）。</summary>
+    /// <summary>整理缩进和空格（一次撤销）；不增删换行，光标留在原来的代码处。有语法错误或已经整齐时返回 false。</summary>
     public bool FormatDocument()
     {
-        var source = ScriptText;
-        var formatted = RoslynScriptService.FormatSource(source, _editor.Options.IndentationSize, DetectNewLine(source));
-        if (string.Equals(formatted, source, StringComparison.Ordinal)) return false;
-        var caret = CaretOffset;
-        _editor.Document.Replace(0, source.Length, formatted);
-        CaretOffset = Math.Min(caret, TextLength);
+        var changes = RoslynScriptService.GetFormattingChanges(ScriptText, _editor.Options.IndentationSize);
+        ApplyChanges(changes);
+        return changes.Count > 0;
+    }
+
+    /// <summary>跳到光标之后（或之前）的下一处错误或警告，到头后从另一端继续。</summary>
+    public bool GoToDiagnostic(bool forward = true)
+    {
+        var diagnostics = _diagnosticRenderer.Current();
+        var caret = SelectionStart;
+        var next = forward
+            ? diagnostics.FirstOrDefault(item => item.Start > caret) ?? diagnostics.FirstOrDefault()
+            : diagnostics.LastOrDefault(item => item.Start < caret) ?? diagnostics.LastOrDefault();
+        if (next is null) return false;
+        NavigateToDiagnostic(next);
         return true;
     }
 
@@ -623,7 +670,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     public bool InsertSnippet(string shortcut) => TryInsertSnippet(shortcut, CompletionStart(), CaretOffset);
 
     /// <summary>立即重新计算折叠区域。</summary>
-    public void RefreshFolding() => ApplyFolding();
+    public void RefreshFolding() => ApplyFolding(ScriptService.GetFoldingSpans(ScriptText));
 
     /// <summary>展开全部折叠。</summary>
     public void ExpandAllFolds()
@@ -665,7 +712,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             if (_disposed || cancellation.IsCancellationRequested || !ReferenceEquals(environment, ScriptEnvironment)
                 || !string.Equals(source, ScriptText, StringComparison.Ordinal))
                 return;
-            ShowDiagnostics(diagnostics);
+            ShowAnalyzedDiagnostics(diagnostics);
         }
         catch (OperationCanceledException)
         {
@@ -691,20 +738,43 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         }
         catch (OperationCanceledException) { return; }
         if (_disposed || cancellation.IsCancellationRequested || !string.Equals(source, ScriptText, StringComparison.Ordinal)) return;
-        _colorizer.SetAll(spans, TextLength);
-        _editor.TextArea.TextView.Redraw();
+        Redraw(_colorizer.SetAll(spans, TextLength));
         UpdateBraceHighlighting();
     }
 
-    /// <summary>显示错误和警告的波浪线与概览标记（只显示用户源码中的错误和警告）。</summary>
+    /// <summary>
+    /// 显示一次编译或运行的错误和警告：波浪线、右侧标记和底部列表；有错误时展开列表。
+    /// 运行时错误一直保留到那一行被修改或下次调用本方法，不会被实时分析的结果盖掉。
+    /// </summary>
     public void ShowDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics)
     {
-        _diagnostics = diagnostics.Where(item => item.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning
-                                                 && item.Origin == RoslynScriptDiagnosticOrigin.UserSource
-                                                 && item.Start >= 0).ToArray();
-        _diagnosticRenderer.Set(_diagnostics, TextLength);
-        _overview.SetDiagnostics(_diagnostics, _editor.Document.LineCount);
+        SetDiagnostics(diagnostics);
+        if (_statusBar.HasErrors) _statusBar.IsListOpen = true;
+    }
+
+    /// <summary>显示编辑过程中自动分析的结果：不展开列表，保留上次运行的错误。</summary>
+    internal void ShowAnalyzedDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics) =>
+        SetDiagnostics(diagnostics.Concat(_diagnosticRenderer.Current().Where(item => item.Origin == RoslynScriptDiagnosticOrigin.Runtime)));
+
+    private void SetDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics)
+    {
+        var visible = diagnostics.Where(item => item.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToArray();
+        _diagnosticRenderer.Set(visible.Where(HasLocation), TextLength);
+        _generalDiagnostics = visible.Where(item => !HasLocation(item)).Select(item => item with { Line = 0 }).ToArray();
+        _runtimeErrorTouched = false;
+        UpdateDiagnosticViews();
         _editor.TextArea.TextView.InvalidateLayer(KnownLayer.Selection);
+
+        static bool HasLocation(RoslynScriptDiagnostic item) =>
+            item.Origin is RoslynScriptDiagnosticOrigin.UserSource or RoslynScriptDiagnosticOrigin.Runtime && item.Start >= 0 && item.Line > 0;
+    }
+
+    private void UpdateDiagnosticViews()
+    {
+        var located = _diagnosticRenderer.Current();
+        _diagnosedLineCount = _editor.Document.LineCount;
+        _overview.SetDiagnostics(located, _diagnosedLineCount);
+        _statusBar.SetDiagnostics(_generalDiagnostics.Concat(located).ToArray());
     }
 
     /// <summary>停止后台分析并释放自有的脚本服务。</summary>
@@ -715,10 +785,11 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _highlightTimer.Stop();
         _completionTimer.Stop();
         _diagnosticTimer.Stop();
+        _occurrenceTimer.Stop();
         CancelBackgroundWork();
+        _occurrenceCancellation?.Cancel();
         _signatureCancellation?.Cancel();
         _quickInfoCancellation?.Cancel();
-        _findWindow?.Close();
         ClearCompletionState();
         _callTip.Hide();
         if (_ownsScriptService) _scriptService.Dispose();
@@ -734,6 +805,15 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             _editor.FontSize = Math.Max(6, FontSize + _zoom);
     }
 
+    /// <summary>当前显示的全部错误和警告，位置已经跟随编辑移动。</summary>
+    public IReadOnlyList<RoslynScriptDiagnostic> CurrentDiagnostics => _generalDiagnostics.Concat(_diagnosticRenderer.Current()).ToArray();
+
+    internal bool IsDiagnosticListOpen => _statusBar.IsListOpen;
+
+    internal ScriptFindBar FindBar => _findBar;
+
+    internal ScriptHighlightColorizer Colorizer => _colorizer;
+
     private double BaseFontSize => ReadLocalValue(FontSizeProperty) != DependencyProperty.UnsetValue ? FontSize : DefaultFontSize;
 
     private void ApplyAppearance()
@@ -744,7 +824,11 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _diagnosticRenderer.Palette = _palette;
         _braceRenderer.Palette = _palette;
         _overview.Palette = _palette;
+        _occurrences.Palette = _palette;
+        _matches.Palette = _palette;
         _debugBar.ApplyPalette(_palette);
+        _statusBar.ApplyPalette(_palette);
+        _findBar.ApplyPalette(_palette);
         _editor.Background = _palette.BackgroundBrush;
         _editor.Foreground = _palette.ForegroundBrush;
         _editor.LineNumbersForeground = _palette.LineNumber;
@@ -774,27 +858,87 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         if (_completion.IsOpen) _completion.UpdateFilter(CurrentCompletionFilter());
         _diagnosticTimer.Stop();
         _diagnosticCancellation?.Cancel();
-        _diagnostics = Array.Empty<RoslynScriptDiagnostic>();
-        _diagnosticRenderer.Clear();
-        _overview.SetDiagnostics(_diagnostics, _editor.Document.LineCount);
-        ApplySyntacticHighlighting();
+        if (_runtimeErrorTouched) SetDiagnostics(_generalDiagnostics.Concat(_diagnosticRenderer.Current().Where(item => item.Origin != RoslynScriptDiagnosticOrigin.Runtime)));
+        else if (_diagnosedLineCount != _editor.Document.LineCount) UpdateDiagnosticViews();
+        ScheduleSyntacticHighlighting();
         ScheduleHighlight();
         ScheduleDiagnostics();
         TextChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    /// <summary>同步应用不依赖语义模型的语法色，首帧和输入期间不会出现纯色文本。</summary>
-    private void ApplySyntacticHighlighting()
+    private void OnCaretMoved()
     {
-        _colorizer.SetSyntax(ScriptService.GetSyntacticHighlightSpans(ScriptText), TextLength);
-        _editor.TextArea.TextView.Redraw();
+        UpdateBraceHighlighting();
+        var caret = _editor.TextArea.Caret;
+        _statusBar.SetPosition(caret.Line, caret.Column);
+        _occurrenceTimer.Stop();
+        _occurrenceTimer.Start();
     }
 
-    private void ApplyFolding()
+    /// <summary>重新计算不依赖语义模型的语法色；已有颜色随文字移动，算好之前不会变成纯色。</summary>
+    private void ScheduleSyntacticHighlighting()
+    {
+        if (_syntaxScheduled) return;
+        _syntaxScheduled = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _syntaxScheduled = false;
+            _ = UpdateSyntacticHighlightingAsync();
+        }));
+    }
+
+    private async Task UpdateSyntacticHighlightingAsync()
+    {
+        // 正在计算时由那一轮在结束后接着算最新的文字。
+        if (_syntaxRunning) return;
+        _syntaxRunning = true;
+        try
+        {
+            int version;
+            do
+            {
+                version = _textVersion;
+                var source = ScriptText;
+                var service = ScriptService;
+                var spans = await Task.Run(() => service.GetSyntacticHighlightSpans(source));
+                if (_disposed) return;
+                if (version != _textVersion) continue;
+                Redraw(_colorizer.SetSyntax(spans, TextLength));
+                UpdateBraceHighlighting();
+            }
+            while (version != _textVersion);
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine($"Script syntactic highlighting failed: {exception}");
+        }
+        finally
+        {
+            _syntaxRunning = false;
+        }
+    }
+
+    private void Redraw((int Start, int End)? range)
+    {
+        if (range is not { } changed) return;
+        var start = Clamp(changed.Start, 0, TextLength);
+        _editor.TextArea.TextView.Redraw(start, Clamp(changed.End, start, TextLength) - start);
+    }
+
+    private async Task UpdateFoldingAsync()
+    {
+        var version = _textVersion;
+        var source = ScriptText;
+        var service = ScriptService;
+        var spans = await Task.Run(() => service.GetFoldingSpans(source));
+        if (version == _textVersion) ApplyFolding(spans);
+    }
+
+    private void ApplyFolding(IReadOnlyList<RoslynScriptFoldingSpan> spans)
     {
         if (_disposed) return;
         var document = _editor.Document;
-        var foldings = ScriptService.GetFoldingSpans(document.Text)
+        var foldings = spans
             .Where(span => span.EndLine > span.StartLine && span.StartLine >= 0 && span.StartLine < document.LineCount)
             .Select(span => new NewFolding(
                 document.GetLineByNumber(span.StartLine + 1).EndOffset,
@@ -803,6 +947,66 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             .OrderBy(folding => folding.StartOffset)
             .ToArray();
         _folding.UpdateFoldings(foldings, -1);
+    }
+
+    /// <summary>给光标所在的变量、方法或类型在本文件里的全部位置加底色。</summary>
+    private async Task MarkOccurrencesAsync()
+    {
+        var version = _textVersion;
+        var caret = CaretOffset;
+        _occurrenceCancellation?.Cancel();
+        _occurrenceCancellation?.Dispose();
+        var cancellation = _occurrenceCancellation = new CancellationTokenSource();
+        try
+        {
+            var spans = await ScriptService.GetOccurrencesAsync(ScriptText, caret, ScriptEnvironment, cancellation.Token);
+            if (_disposed || cancellation.IsCancellationRequested || version != _textVersion || caret != CaretOffset) return;
+            if (_occurrences.Set(spans)) _editor.TextArea.TextView.InvalidateLayer(KnownLayer.Selection);
+        }
+        catch (OperationCanceledException)
+        {
+            // 光标又动了，由下一次计算代替。
+        }
+    }
+
+    /// <summary>标出查找到的全部匹配。</summary>
+    internal void ShowMatches(IReadOnlyList<RoslynScriptTextSpan> matches)
+    {
+        if (_matches.Set(matches)) _editor.TextArea.TextView.InvalidateLayer(KnownLayer.Selection);
+    }
+
+    /// <summary>首次着色完成后在后台准备好补全和格式化，第一次用时不再等待。</summary>
+    private void WarmUp()
+    {
+        if (_warmedUp) return;
+        _warmedUp = true;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RoslynScriptService.WarmUpAsync();
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine($"Script editor warm-up failed: {exception}");
+            }
+        });
+    }
+
+    /// <summary>应用一组互不重叠的修改（一次撤销）；光标随所在的文字移动。</summary>
+    private void ApplyChanges(IEnumerable<RoslynScriptTextChange> changes)
+    {
+        var document = _editor.Document;
+        document.BeginUpdate();
+        try
+        {
+            foreach (var change in changes.OrderByDescending(change => change.Start))
+                document.Replace(change.Start, change.Length, change.NewText);
+        }
+        finally
+        {
+            document.EndUpdate();
+        }
     }
 
     private void OnTextEntering(object? sender, TextCompositionEventArgs e)
@@ -852,6 +1056,12 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             e.Handled = true;
             return;
         }
+        if (key == Key.Escape && _findBar.Visibility == Visibility.Visible)
+        {
+            _findBar.Close();
+            e.Handled = true;
+            return;
+        }
         if (key == Key.Back && !control && !alt && ScriptEditorInputBehavior.ShouldDeletePair(ScriptText, CaretOffset, SelectionLength))
         {
             _editor.Document.Remove(CaretOffset - 1, 2);
@@ -865,6 +1075,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             (true, false, false, Key.Divide) => Run(ToggleLineComment),
             (true, false, false, Key.F) => Run(() => ShowFindReplace()),
             (true, false, false, Key.H) => Run(() => ShowFindReplace(showReplace: true)),
+            (false, _, false, Key.F3) => Run(() => FindAgain(forward: !shift)),
+            (false, _, false, Key.F8) => Run(() => GoToDiagnostic(forward: !shift)),
             (true, false, false, Key.G) => Run(PromptGoToLine),
             (true, true, false, Key.F) => Run(() => FormatDocument()),
             (true, false, false, Key.OemPeriod) when CodeFixRequested is not null => Run(RequestCodeFix),
@@ -877,6 +1089,13 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             (false, false, false, Key.F12) => Run(RequestDefinition),
             _ => false
         };
+    }
+
+    /// <summary>F3：重复上次的查找；还没查找过时查找选中的文字。</summary>
+    private void FindAgain(bool forward)
+    {
+        if (_findBar.SearchText.Length == 0) ShowFindReplace();
+        else _findBar.Move(forward);
     }
 
     private static bool Run(Action action)
@@ -971,18 +1190,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         else
         {
             _insertingPair = true;
-            var document = _editor.Document;
-            document.BeginUpdate();
-            try
-            {
-                foreach (var change in edit.Changes.OrderByDescending(change => change.Start))
-                    document.Replace(change.Start, change.Length, change.NewText);
-            }
-            finally
-            {
-                document.EndUpdate();
-                _insertingPair = false;
-            }
+            try { ApplyChanges(edit.Changes); }
+            finally { _insertingPair = false; }
             _editor.Select(Clamp(edit.NewCaretPosition, 0, TextLength), 0);
             _editor.CaretOffset = Clamp(edit.NewCaretPosition, 0, TextLength);
         }
@@ -1028,7 +1237,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         {
             var actions = GetCodeActions(diagnostic);
             var hint = actions.Count == 0 ? string.Empty : $"\n快速修复：{actions[0].Title}（Ctrl+. 或右键）";
-            _callTip.Show(_editor.TextArea.TextView, anchor, $"{diagnostic.Id}: {diagnostic.Message}\n第 {diagnostic.Line} 行，第 {diagnostic.Column} 列{hint}", CallTipPurpose.Hover, _palette);
+            _callTip.Show(_editor.TextArea.TextView, anchor, $"{(diagnostic.Origin == RoslynScriptDiagnosticOrigin.Runtime ? "上次运行出错 · " : string.Empty)}{diagnostic.Id}: {diagnostic.Message}\n第 {diagnostic.Line} 行，第 {diagnostic.Column} 列{hint}", CallTipPurpose.Hover, _palette);
             return;
         }
         var source = ScriptText;
@@ -1286,33 +1495,32 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     private (int First, int Second) FindBracePair(int caret)
     {
-        var document = _editor.Document;
-        if (document.TextLength == 0) return (-1, -1);
+        var source = ScriptText;
+        if (source.Length == 0) return (-1, -1);
         int brace = -1;
-        if (caret > 0 && IsBrace(document.GetCharAt(caret - 1)) && !_colorizer.IsLiteralOrComment(caret - 1)) brace = caret - 1;
-        else if (caret < document.TextLength && IsBrace(document.GetCharAt(caret)) && !_colorizer.IsLiteralOrComment(caret)) brace = caret;
-        if (brace >= 0) return (brace, MatchBrace(brace));
+        if (caret > 0 && IsBrace(source[caret - 1]) && !_colorizer.IsLiteralOrComment(caret - 1)) brace = caret - 1;
+        else if (caret < source.Length && IsBrace(source[caret]) && !_colorizer.IsLiteralOrComment(caret)) brace = caret;
+        if (brace >= 0) return (brace, MatchBrace(source, brace));
         // 不在括号旁：高亮光标所在的 { } 块。
         var depth = 0;
-        for (var position = Math.Min(caret - 1, document.TextLength - 1); position >= 0; position--)
+        for (var position = Math.Min(caret - 1, source.Length - 1); position >= 0; position--)
         {
-            var character = document.GetCharAt(position);
+            var character = source[position];
             if (character is not ('{' or '}') || _colorizer.IsLiteralOrComment(position)) continue;
             if (character == '}') depth++;
             else if (depth > 0) depth--;
             else
             {
-                var match = MatchBrace(position);
+                var match = MatchBrace(source, position);
                 return match >= caret ? (position, match) : (-1, -1);
             }
         }
         return (-1, -1);
     }
 
-    private int MatchBrace(int position)
+    private int MatchBrace(string source, int position)
     {
-        var document = _editor.Document;
-        var character = document.GetCharAt(position);
+        var character = source[position];
         var (open, close, step) = character switch
         {
             '(' => ('(', ')', 1),
@@ -1323,9 +1531,9 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             _ => ('}', '{', -1)
         };
         var depth = 0;
-        for (var index = position; index >= 0 && index < document.TextLength; index += step)
+        for (var index = position; index >= 0 && index < source.Length; index += step)
         {
-            var current = document.GetCharAt(index);
+            var current = source[index];
             if (current != open && current != close || _colorizer.IsLiteralOrComment(index)) continue;
             if (current == open) depth++;
             else if (--depth == 0) return index;
@@ -1343,6 +1551,14 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.Select(line.Offset, 0);
         _editor.CaretOffset = line.Offset;
         _editor.ScrollTo(number, 0);
+        Focus();
+    }
+
+    private void NavigateToDiagnostic(RoslynScriptDiagnostic diagnostic)
+    {
+        if (diagnostic.Line <= 0) return;
+        NavigateToLine(diagnostic.Line - 1);
+        SelectionStart = diagnostic.Start;
         Focus();
     }
 
@@ -1374,12 +1590,6 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     private static string NormalizeDisplayText(string item) =>
         string.Join(" ", item.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
-
-    private static string DetectNewLine(string source)
-    {
-        var lineFeed = source.IndexOf('\n');
-        return lineFeed < 0 ? Environment.NewLine : lineFeed > 0 && source[lineFeed - 1] == '\r' ? "\r\n" : "\n";
-    }
 
     private static int FindText(string source, string value, int start, StringComparison comparison, bool wholeWord)
     {

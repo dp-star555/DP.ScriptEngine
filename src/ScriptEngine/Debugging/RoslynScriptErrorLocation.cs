@@ -3,6 +3,8 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Runtime.CompilerServices;
+using Microsoft.CodeAnalysis.Text;
+using ScriptEngine.Compilation;
 using ScriptEngine.Debugging;
 
 namespace ScriptEngine;
@@ -100,9 +102,15 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
                 debug is null ? item.FileName : debug.Session.GetSourcePath(debug.ScriptId, item.FileName),
                 path,
                 StringComparison.Ordinal));
-            return file is null
-                ? null
-                : new RoslynScriptErrorLocation(file.FileName, found.StartLine, found.StartColumn, found.EndLine, found.EndColumn);
+            if (file is null) return null;
+            var span = new LinePositionSpan(
+                new LinePosition(found.StartLine - 1, found.StartColumn - 1),
+                new LinePosition(found.EndLine - 1, found.EndColumn - 1));
+            // 正常执行的脚本在循环里加了取消判断，换回用户源码的列；断点调试用的是原样源码。
+            if (debug is null && LoopGuardedSource.Create(RoslynCompilationFactory.ParseUserSource(file)) is { } guarded)
+                span = guarded.Source.ToOriginal(span);
+            return new RoslynScriptErrorLocation(
+                file.FileName, span.Start.Line + 1, span.Start.Character + 1, span.End.Line + 1, span.End.Character + 1);
         }
     }
 }
