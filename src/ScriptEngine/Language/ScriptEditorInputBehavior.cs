@@ -10,8 +10,6 @@ internal sealed class ScriptEditorInputBehavior
     private int _pendingSnippetStart = -1;
     private int _pendingSnippetCaret = -1;
 
-    public IReadOnlyList<string> SnippetShortcuts => Snippets.Keys.OrderBy(item => item, StringComparer.Ordinal).ToArray();
-
     public ScriptSnippetDecision ProcessTab(
         string source,
         int caret,

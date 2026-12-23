@@ -26,7 +26,6 @@ internal sealed class ScriptCompletionPopup
     private readonly Dictionary<string, long> _recent = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<RoslynScriptCompletionItem> _source = Array.Empty<RoslynScriptCompletionItem>();
     private long _sequence;
-    private ScriptEditorPalette _palette = ScriptEditorPalette.From(null, null);
 
     public ScriptCompletionPopup()
     {
@@ -93,8 +92,6 @@ internal sealed class ScriptCompletionPopup
     public event EventHandler<RoslynScriptCompletionItem>? ItemAccepted;
 
     public bool IsOpen => _popup.IsOpen;
-
-    public int ItemCount => _list.Items.Count;
 
     public RoslynScriptCompletionItem? SelectedItem => (_list.SelectedItem as CompletionRow)?.Item;
 
@@ -207,7 +204,6 @@ internal sealed class ScriptCompletionPopup
 
     private void ApplyPalette(ScriptEditorPalette palette)
     {
-        _palette = palette;
         _frame.Background = palette.PopupBackground;
         _frame.BorderBrush = palette.PopupBorder;
         _list.Foreground = palette.ForegroundBrush;
