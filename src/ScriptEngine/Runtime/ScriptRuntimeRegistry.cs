@@ -35,15 +35,9 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
         }
     }
 
-    /// <summary>记录脚本最近一次运行的错误；运行成功时传 null 清除。</summary>
-    public void SetLastError(string scriptId, ScriptRuntimeError? error)
-    {
-        if (_slots.Get(scriptId) is { } slot) slot.LastError = error;
-    }
-
-    /// <summary>脚本最近一次运行的错误；没有出错或脚本已移除时为 null。</summary>
-    public ScriptRuntimeError? GetLastError(string scriptId) =>
-        _slots.Get(scriptId)?.LastError;
+    /// <summary>已加载、还没有开始卸载的全部脚本版本；同一脚本当前的版本排在最前。</summary>
+    public IReadOnlyList<(string ScriptId, LoadedScriptRevision Revision)> GetLoaded() =>
+        _slots.ToArray().SelectMany(item => item.Value.GetLoaded().Select(revision => (item.Key, revision))).ToArray();
 
     /// <summary>移除一个脚本的当前热版本；活动执行完成后再实际卸载。</summary>
     public void Remove(string scriptId)
@@ -71,7 +65,6 @@ internal sealed class ScriptRuntimeSlot
     private readonly List<LoadedScriptRevision> _retired = new();
     private LoadedScriptRevision? _current;
     private bool _closed;
-    private volatile ScriptRuntimeError? _lastError;
 
     public ScriptRuntimeSlot(string scriptId, Action<string> revisionUnloaded)
     {
@@ -79,11 +72,10 @@ internal sealed class ScriptRuntimeSlot
         _revisionUnloaded = revisionUnloaded;
     }
 
-    /// <summary>最近一次运行的错误，与运行槽同生命周期。</summary>
-    public ScriptRuntimeError? LastError
+    /// <summary>当前版本，以及还有执行没结束的旧版本。</summary>
+    public IReadOnlyList<LoadedScriptRevision> GetLoaded()
     {
-        get => _lastError;
-        set => _lastError = value;
+        lock (_gate) return _current is null ? _retired.ToArray() : _retired.Prepend(_current).ToArray();
     }
 
     /// <summary>取得运行租约；运行槽已经移除时返回 null。</summary>
@@ -205,7 +197,7 @@ internal sealed class LoadedScriptRevision : IDisposable
     private CollectibleScriptLoadContext? _loadContext;
 #endif
 
-    private LoadedScriptRevision(string revision, Type programType
+    private LoadedScriptRevision(RoslynScriptCompilationArtifact artifact, Type programType
 #if NETFRAMEWORK
         , ResolveEventHandler assemblyResolver
 #else
@@ -213,7 +205,8 @@ internal sealed class LoadedScriptRevision : IDisposable
 #endif
         )
     {
-        Revision = revision;
+        Revision = artifact.Revision;
+        References = artifact.RuntimeReferences.Values;
         _programType = programType;
 #if NETFRAMEWORK
         _assemblyResolver = assemblyResolver;
@@ -223,6 +216,10 @@ internal sealed class LoadedScriptRevision : IDisposable
     }
 
     public string Revision { get; }
+
+    /// <summary>编译时引用的 DLL，包括实际用主程序那一份的。</summary>
+    public IEnumerable<RuntimeReference> References { get; }
+
     public int ActiveRuns { get; set; }
     public bool Retired { get; set; }
 
@@ -247,13 +244,12 @@ internal sealed class LoadedScriptRevision : IDisposable
         AppDomain.CurrentDomain.AssemblyResolve += resolver;
         try
         {
-            foreach (var reference in artifact.RuntimeReferences.Values)
-                if (HostAssemblies.Find(reference.Name) is null) Assembly.LoadFrom(reference.Path);
+            HostAssemblies.LoadMissing(artifact.RuntimeReferences.Values);
             var assembly = modulePath is null
                 ? Assembly.Load(artifact.AssemblyBytes, artifact.PdbBytes)
                 : Assembly.LoadFile(modulePath);
             var programType = ResolveProgramType(assembly, artifact.EntryTypeName);
-            return new LoadedScriptRevision(artifact.Revision, programType, resolver);
+            return new LoadedScriptRevision(artifact, programType, resolver);
         }
         catch
         {
@@ -268,7 +264,7 @@ internal sealed class LoadedScriptRevision : IDisposable
                 ? LoadFromMemory(context, artifact)
                 : context.LoadFromAssemblyPath(modulePath);
             var programType = ResolveProgramType(assembly, artifact.EntryTypeName);
-            return new LoadedScriptRevision(artifact.Revision, programType, context);
+            return new LoadedScriptRevision(artifact, programType, context);
         }
         catch
         {

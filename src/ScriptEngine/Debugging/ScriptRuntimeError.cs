@@ -8,21 +8,36 @@ internal sealed class ScriptRuntimeError
 {
     private readonly string _exceptionType;
     private readonly string _message;
-    private readonly RoslynScriptErrorLocation _location;
+    private readonly RoslynScriptErrorLocation? _location;
     private readonly string _lineText;
 
-    public ScriptRuntimeError(Exception exception, RoslynScriptErrorLocation location, IReadOnlyList<RoslynScriptSourceFile> files)
+    public ScriptRuntimeError(Exception exception, RoslynScriptErrorLocation? location, IReadOnlyList<RoslynScriptSourceFile> files)
     {
         _exceptionType = exception.GetType().Name;
         _message = exception.Message;
         _location = location;
+        _lineText = string.Empty;
+        if (location is null) return;
         var text = SourceText.From(files.First(file => file.FileName == location.SourceName).Source);
         _lineText = text.Lines[location.Line - 1].ToString();
     }
 
-    /// <summary>按当前源码生成可跳转的诊断；出错那一行已经改动或移位时返回 null。</summary>
+    /// <summary>不对应具体源码的诊断，只有行列号。</summary>
+    public RoslynScriptDiagnostic ToDiagnostic() => new(
+        _exceptionType,
+        DiagnosticSeverity.Error,
+        _message,
+        0,
+        0,
+        _location?.Line ?? 0,
+        _location?.Column ?? 0,
+        _location?.SourceName,
+        RoslynScriptDiagnosticOrigin.Runtime);
+
+    /// <summary>按当前源码生成可跳转的诊断；没有位置，或出错那一行已经改动时返回 null。</summary>
     public RoslynScriptDiagnostic? ToDiagnostic(string source)
     {
+        if (_location is null) return null;
         var text = SourceText.From(source);
         if (_location.Line > text.Lines.Count) return null;
         var line = text.Lines[_location.Line - 1];

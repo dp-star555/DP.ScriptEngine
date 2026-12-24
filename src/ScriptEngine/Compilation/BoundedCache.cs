@@ -20,6 +20,14 @@ internal sealed class BoundedCache<T> where T : class
         get { lock (_gate) return _items.Count; }
     }
 
+    public int Capacity => _capacity;
+
+    /// <summary>当前全部项；不影响移除的先后。</summary>
+    public IReadOnlyList<KeyValuePair<string, T>> ToArray()
+    {
+        lock (_gate) return _order.ToArray();
+    }
+
     /// <summary>取一项；没有时返回 null。</summary>
     public T? Get(string key)
     {

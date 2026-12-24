@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -22,6 +23,7 @@ public sealed class RoslynScriptService : IDisposable
     private readonly RoslynScriptEditingService _editingService = new();
     private readonly ScriptRuntimeRegistry _runtimeRegistry;
     private readonly ConditionalWeakTable<RoslynScriptEnvironment, StableEnvironmentSnapshotCache> _stableSnapshots = new();
+    private readonly BoundedCache<ScriptRunRecord> _runs;
     private readonly TimeSpan _loopStopDelay;
     private bool _disposed;
 
@@ -38,6 +40,7 @@ public sealed class RoslynScriptService : IDisposable
         _languageService = new RoslynScriptLanguageService(_analysisProvider);
         _runtimeRegistry = new ScriptRuntimeRegistry(effectiveOptions.RuntimeSlotCapacity);
         _runtimeRegistry.RevisionUnloaded += _compiler.RemoveCachedRevision;
+        _runs = new BoundedCache<ScriptRunRecord>(effectiveOptions.RuntimeSlotCapacity);
         _loopStopDelay = effectiveOptions.LoopStopDelay;
     }
 
@@ -199,12 +202,50 @@ public sealed class RoslynScriptService : IDisposable
         return ExecuteFilesAsync(scriptId, SingleFile(source), hostContext, environment, cancellationToken);
     }
 
-    /// <summary>移除指定脚本的当前热版本；活动执行结束后再完成卸载。</summary>
+    /// <summary>移除指定脚本的当前热版本和运行数据；活动执行结束后再完成卸载。</summary>
     public void RemoveProgram(string scriptId)
     {
         ThrowIfDisposed();
         _runtimeRegistry.Remove(scriptId);
+        _runs.Remove(scriptId);
     }
+
+    /// <summary>
+    /// 当前的运行数据：每个脚本的执行次数、耗时和最近错误，编译和缓存情况，已加载的 DLL。
+    /// 引擎只提供数据，宿主需要时读取，可以在脚本运行时从任意线程调用。
+    /// </summary>
+    public RoslynScriptStatistics GetStatistics()
+    {
+        ThrowIfDisposed();
+        var loaded = _runtimeRegistry.GetLoaded();
+        var revisions = loaded.ToLookup(item => item.ScriptId, item => item.Revision.Revision, StringComparer.Ordinal);
+        return new RoslynScriptStatistics(
+            _runs.ToArray()
+                .OrderBy(item => item.Key, StringComparer.Ordinal)
+                .Select(item => item.Value.GetStatistics(item.Key, revisions[item.Key].ToArray()))
+                .ToArray(),
+            _runs.Capacity,
+            _compiler.GetStatistics(),
+            GetLoadedReferences(loaded),
+            loaded.Count,
+            AppDomain.CurrentDomain.GetAssemblies().Count(item =>
+                item.GetName().Name?.StartsWith(RoslynScriptCompiler.AssemblyNamePrefix, StringComparison.Ordinal) == true));
+    }
+
+    private static IReadOnlyList<RoslynScriptLoadedReference> GetLoadedReferences(
+        IReadOnlyList<(string ScriptId, LoadedScriptRevision Revision)> loaded) =>
+        loaded
+            .SelectMany(item => item.Revision.References.Select(reference => (item.ScriptId, Reference: reference)))
+            .GroupBy(item => (item.Reference.Name, item.Reference.Path, item.Reference.ModuleVersionId))
+            .Where(group => !HostAssemblies.Provides(group.Key.Name))
+            .OrderBy(group => group.Key.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(group => group.Key.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new RoslynScriptLoadedReference(
+                group.Key.Name,
+                group.Key.Path,
+                group.Key.ModuleVersionId,
+                group.Select(item => item.ScriptId).Distinct(StringComparer.Ordinal).OrderBy(id => id, StringComparer.Ordinal).ToArray()))
+            .ToArray();
 
     /// <summary>异步获取指定光标位置的语义补全项。</summary>
     public async Task<IReadOnlyList<RoslynScriptCompletionItem>> GetCompletionsAsync(
@@ -227,7 +268,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本补全分析失败：{exception}");
+            Debug.WriteLine($"脚本补全分析失败：{exception}");
             return Array.Empty<RoslynScriptCompletionItem>();
         }
     }
@@ -258,7 +299,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本签名分析失败：{exception}");
+            Debug.WriteLine($"脚本签名分析失败：{exception}");
             return null;
         }
     }
@@ -282,7 +323,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本快速信息分析失败：{exception}");
+            Debug.WriteLine($"脚本快速信息分析失败：{exception}");
             return null;
         }
     }
@@ -303,7 +344,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本同名位置查找失败：{exception}");
+            Debug.WriteLine($"脚本同名位置查找失败：{exception}");
             return Array.Empty<RoslynScriptTextSpan>();
         }
     }
@@ -327,7 +368,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本定义定位失败：{exception}");
+            Debug.WriteLine($"脚本定义定位失败：{exception}");
             return null;
         }
     }
@@ -367,7 +408,7 @@ public sealed class RoslynScriptService : IDisposable
     {
         ThrowIfDisposed();
         if (scriptId is null) throw new ArgumentNullException(nameof(scriptId));
-        return _runtimeRegistry.GetLastError(scriptId)?.ToDiagnostic(source ?? string.Empty);
+        return _runs.Get(scriptId)?.CurrentError?.ToDiagnostic(source ?? string.Empty);
     }
 
     /// <summary>将代码修复应用到对应源码快照。</summary>
@@ -405,7 +446,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException and not ArgumentException)
         {
-            System.Diagnostics.Debug.WriteLine($"多文件脚本补全失败：{exception}");
+            Debug.WriteLine($"多文件脚本补全失败：{exception}");
             return Array.Empty<RoslynScriptCompletionItem>();
         }
     }
@@ -433,7 +474,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException and not ArgumentException)
         {
-            System.Diagnostics.Debug.WriteLine($"多文件脚本定义定位失败：{exception}");
+            Debug.WriteLine($"多文件脚本定义定位失败：{exception}");
             return null;
         }
     }
@@ -470,7 +511,7 @@ public sealed class RoslynScriptService : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            System.Diagnostics.Debug.WriteLine($"脚本高亮分析失败：{exception}");
+            Debug.WriteLine($"脚本高亮分析失败：{exception}");
             return Array.Empty<RoslynScriptHighlightSpan>();
         }
     }
@@ -560,7 +601,7 @@ public sealed class RoslynScriptService : IDisposable
     private static string ComputeSourceHash(IReadOnlyList<RoslynScriptSourceFile> files) =>
         ScriptEnvironmentSnapshot.ComputeHash(string.Join("\n", files.Select(file => file.FileName + "\n" + file.Source)));
 
-    /// <summary>编译并执行；脚本标识为空表示匿名脚本，按修订占用运行槽。</summary>
+    /// <summary>执行并记录运行数据；匿名脚本没有固定标识，不记录。</summary>
     private async Task<RoslynScriptExecutionResult> ExecuteFilesAsync(
         string? scriptId,
         IReadOnlyList<RoslynScriptSourceFile> files,
@@ -569,6 +610,40 @@ public sealed class RoslynScriptService : IDisposable
         CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        if (scriptId is null)
+            return await RunFilesAsync(null, files, hostContext, environment, null, cancellationToken).ConfigureAwait(false);
+
+        var run = _runs.GetOrAdd(scriptId, static () => new ScriptRunRecord(), out _).Start();
+        try
+        {
+            var result = await RunFilesAsync(scriptId, files, hostContext, environment, run, cancellationToken).ConfigureAwait(false);
+            if (result.Diagnostics.FirstOrDefault(item => item.Severity == DiagnosticSeverity.Error) is { } error)
+                run.FailCompilation(error);
+            else
+                run.Succeed();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            if (IsCanceled(exception, cancellationToken)) run.Cancel();
+            else run.Fail(exception, files);
+            throw;
+        }
+    }
+
+    /// <summary>是不是按调用方的要求停下来的；死循环被强制停止属于脚本错误。</summary>
+    private static bool IsCanceled(Exception exception, CancellationToken cancellationToken) =>
+        exception is OperationCanceledException and not ScriptLoopStoppedException && cancellationToken.IsCancellationRequested;
+
+    /// <summary>编译并执行；脚本标识为空表示匿名脚本，按修订占用运行槽。</summary>
+    private async Task<RoslynScriptExecutionResult> RunFilesAsync(
+        string? scriptId,
+        IReadOnlyList<RoslynScriptSourceFile> files,
+        object? hostContext,
+        RoslynScriptEnvironment? environment,
+        ScriptRun? run,
+        CancellationToken cancellationToken)
+    {
         environment ??= _defaultEnvironment;
         var debug = RoslynScriptDebugging.GetTarget(scriptId, files);
         var compilation = await CompileFilesAsync(files, environment, debug, cancellationToken).ConfigureAwait(false);
@@ -588,26 +663,28 @@ public sealed class RoslynScriptService : IDisposable
             environment.Services,
             environment.Output ?? TextWriter.Null);
         using var loopGuard = ScriptLoopGuard.Enter(cancellationToken, _loopStopDelay);
+        // 编译和加载期间可能已经请求停止；进入脚本前再确认，避免停止后仍发出设备动作。
+        cancellationToken.ThrowIfCancellationRequested();
+        var started = Stopwatch.GetTimestamp();
         try
         {
-            // 编译和加载期间可能已经请求停止；进入脚本前再确认，避免停止后仍发出设备动作。
-            cancellationToken.ThrowIfCancellationRequested();
             var program = lease.CreateProgram();
             cancellationToken.ThrowIfCancellationRequested();
             var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
-            if (scriptId is not null) _runtimeRegistry.SetLastError(scriptId, null);
             if (debug is not null && RoslynScriptDebugging.GetSuspendedWarning(debug) is { } suspended)
                 diagnostics = diagnostics.Append(suspended).ToArray();
             return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException or ScriptLoopStoppedException
-                                             || !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (!IsCanceled(exception, cancellationToken))
         {
-            var location = RoslynScriptErrorLocation.Capture(
-                exception, lease.Assembly, compilation.Artifact.PdbBytes, files, debug);
-            if (scriptId is not null)
-                _runtimeRegistry.SetLastError(scriptId, location is null ? null : new ScriptRuntimeError(exception, location, files));
+            var location = RoslynScriptErrorLocation.Capture(exception, lease.Assembly, compilation.Artifact.PdbBytes, files, debug);
+            if (run is not null) run.Location = location;
             throw;
+        }
+        finally
+        {
+            // 断点停着的时间不是脚本自己的耗时。
+            if (run is not null && debug is null) run.Ticks = Stopwatch.GetTimestamp() - started;
         }
     }
 

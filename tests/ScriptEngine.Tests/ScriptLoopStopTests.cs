@@ -20,9 +20,9 @@ public sealed class ScriptLoopStopTests
         using var service = CreateService(TimeSpan.FromMilliseconds(100));
         var source = Program(body + "return 0;");
         await service.CompileProgramAsync(source);
-        using var cancellation = new CancellationTokenSource(100);
+        using var cancellation = new CancellationTokenSource();
 
-        var run = service.ExecuteAsync("loop", source, null, null, cancellation.Token);
+        var run = service.ExecuteAsync("loop", source, cancellation, null, cancellation.Token);
         Assert.Same(run, await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(20))));
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => run);
 
@@ -40,9 +40,9 @@ public sealed class ScriptLoopStopTests
         using var service = CreateService(TimeSpan.FromSeconds(30));
         var source = Program("while (!cancellationToken.IsCancellationRequested) Thread.Sleep(1);\nreturn 7;");
         await service.CompileProgramAsync(source);
-        using var cancellation = new CancellationTokenSource(50);
+        using var cancellation = new CancellationTokenSource();
 
-        var result = await service.ExecuteAsync("polite", source, null, null, cancellation.Token);
+        var result = await service.ExecuteAsync("polite", source, cancellation, null, cancellation.Token);
 
         Assert.Equal(7, result.ReturnValue);
         Assert.Equal(0, ScriptLoopGuard.Pending);
@@ -53,11 +53,11 @@ public sealed class ScriptLoopStopTests
     {
         using var service = CreateService(TimeSpan.Zero);
         var done = new int[1];
-        const string body = "var done = (int[])context.HostContext!;\ntry { while (true) { } }\nfinally { for (var i = 0; i < 1000; i++) done[0]++; }";
+        const string body = "var host = (object[])context.HostContext!; var done = (int[])host[0]; ((CancellationTokenSource)host[1]).CancelAfter(50);\ntry { while (true) { } }\nfinally { for (var i = 0; i < 1000; i++) done[0]++; }";
         await service.CompileProgramAsync(Program(body));
-        using var cancellation = new CancellationTokenSource(50);
+        using var cancellation = new CancellationTokenSource();
 
-        await Assert.ThrowsAsync<ScriptLoopStoppedException>(() => service.ExecuteAsync("cleanup", Program(body), done, null, cancellation.Token));
+        await Assert.ThrowsAsync<ScriptLoopStoppedException>(() => service.ExecuteAsync("cleanup", Program(body), new object[] { done, cancellation }, null, cancellation.Token));
 
         Assert.Equal(1000, done[0]);
     }
@@ -67,13 +67,13 @@ public sealed class ScriptLoopStopTests
     {
         using var service = CreateService(TimeSpan.FromMilliseconds(20));
         await service.CompileProgramAsync(Program("while (true) { }"));
-        using var canceled = new CancellationTokenSource(50);
+        using var canceled = new CancellationTokenSource();
         using var running = new CancellationTokenSource();
         var flag = new bool[1];
         var other = Task.Run(() => service.ExecuteAsync("other", Program("var flag = (bool[])context.HostContext!;\nwhile (!Volatile.Read(ref flag[0])) { }\nreturn 1;"), flag, null, running.Token));
 
         await Assert.ThrowsAsync<ScriptLoopStoppedException>(() =>
-            Task.Run(() => service.ExecuteAsync("stuck", Program("while (true) { }"), null, null, canceled.Token)));
+            Task.Run(() => service.ExecuteAsync("stuck", Program("while (true) { }"), canceled, null, canceled.Token)));
         Assert.False(other.IsCompleted);
         Volatile.Write(ref flag[0], true);
 
@@ -104,9 +104,9 @@ public sealed class ScriptLoopStopTests
         using var service = CreateService(Timeout.InfiniteTimeSpan);
         const string body = "var watch = System.Diagnostics.Stopwatch.StartNew();\nwhile (watch.ElapsedMilliseconds < 300) { }\nreturn 3;";
         await service.CompileProgramAsync(Program(body));
-        using var cancellation = new CancellationTokenSource(20);
+        using var cancellation = new CancellationTokenSource();
 
-        Assert.Equal(3, (await service.ExecuteAsync("off", Program(body), null, null, cancellation.Token)).ReturnValue);
+        Assert.Equal(3, (await service.ExecuteAsync("off", Program(body), cancellation, null, cancellation.Token)).ReturnValue);
     }
 
     [Theory]
@@ -165,13 +165,14 @@ async IAsyncEnumerable<int> Numbers() { for (var k = 0; k < 2; k++) { await Task
         for (Exception? current = exception; current is not null; current = current.InnerException) yield return current;
     }
 
+    // 宿主上下文是取消源时，脚本开始执行后才计时取消；编译和加载多慢都不会提前取消。
     private static string Program(string body) => $$"""
 using ScriptEngine;
 public sealed class DemoProgram : ICSharpProgram
 {
     public async ValueTask<object?> ExecuteAsync(CSharpProgramContext context, CancellationToken cancellationToken)
     {
-        await Task.CompletedTask;
+        await Task.CompletedTask; (context.HostContext as CancellationTokenSource)?.CancelAfter(50);
 {{body}}
     }
 }
