@@ -97,7 +97,7 @@ internal sealed class RoslynScriptAnalysisProvider
         var compilation = RoslynCompilationFactory.Create(
             trees,
             environment,
-            "DynamicCSharpProgram_" + revision.Substring(0, 16));
+            RoslynScriptCompiler.AssemblyNamePrefix + revision.Substring(0, 16));
         var documents = trees.Select(tree =>
         {
             var root = tree.GetCompilationUnitRoot();

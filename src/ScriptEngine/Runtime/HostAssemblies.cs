@@ -1,6 +1,8 @@
 using System.Reflection;
 using ScriptEngine.Compilation;
-#if !NETFRAMEWORK
+#if NETFRAMEWORK
+using System.Collections.Concurrent;
+#else
 using System.Runtime.Loader;
 #endif
 
@@ -15,6 +17,30 @@ internal static class HostAssemblies
             !item.IsDynamic
             && !IsLoadedForScripts(item)
             && string.Equals(item.GetName().Name, name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>脚本引用的这个程序集实际用的是不是主程序的。</summary>
+    public static bool Provides(string name) =>
+#if NETFRAMEWORK
+        !LoadedForScripts.ContainsKey(name);
+#else
+        Find(name) is not null || ScriptEnvironmentSnapshot.FindPlatformAssembly(name) is not null;
+#endif
+
+#if NETFRAMEWORK
+    // .NET Framework 里为脚本加载的 DLL 和主程序的在同一个域里，只能自己记下来。
+    private static readonly ConcurrentDictionary<string, string> LoadedForScripts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>主程序没有的 DLL 从脚本引用的位置加载。</summary>
+    public static void LoadMissing(IEnumerable<RuntimeReference> references)
+    {
+        foreach (var reference in references)
+        {
+            if (Find(reference.Name) is not null) continue;
+            Assembly.LoadFrom(reference.Path);
+            LoadedForScripts[reference.Name] = reference.Path;
+        }
+    }
+#endif
 
     /// <summary>
     /// 用户引用的 DLL 与主程序正在使用的不是同一份时报错。同名程序集只能用主程序那一份，

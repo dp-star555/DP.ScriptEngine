@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -11,8 +12,15 @@ namespace ScriptEngine.Compilation;
 /// <summary>只负责 Roslyn 编译和入口契约验证；编译阶段不会加载脚本程序集。</summary>
 internal sealed class RoslynScriptCompiler
 {
+    /// <summary>脚本程序集名称的开头，后面是修订标识。</summary>
+    public const string AssemblyNamePrefix = "DynamicCSharpProgram_";
+
     private readonly BoundedCache<RoslynScriptCompilationResult> _completedCache;
     private readonly RoslynScriptAnalysisProvider _analysisProvider;
+    private long _count;
+    private long _failedCount;
+    private long _cacheHits;
+    private long _ticks;
 
     public RoslynScriptCompiler(RoslynScriptAnalysisProvider analysisProvider, int cacheCapacity)
     {
@@ -33,13 +41,34 @@ internal sealed class RoslynScriptCompiler
             revision = ScriptEnvironmentSnapshot.ComputeHash(
                 revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId)
                 + string.Concat(debug.Breakpoints.Select(item => $"\nBreakpoint={item.Id}:{item.FileName}:{item.Line}")));
-        if (_completedCache.Get(revision) is { } cached) return cached;
+        if (_completedCache.Get(revision) is { } cached)
+        {
+            Interlocked.Increment(ref _cacheHits);
+            return cached;
+        }
 
         var result = await Task.Run(
-            () => CompileCore(files, environment, revision, debug, cancellationToken),
+            () =>
+            {
+                var watch = Stopwatch.StartNew();
+                var compiled = CompileCore(files, environment, revision, debug, cancellationToken);
+                Interlocked.Add(ref _ticks, watch.Elapsed.Ticks);
+                Interlocked.Increment(ref _count);
+                if (!compiled.Success) Interlocked.Increment(ref _failedCount);
+                return compiled;
+            },
             cancellationToken).ConfigureAwait(false);
         return _completedCache.GetOrAdd(revision, () => result, out _);
     }
+
+    /// <summary>服务创建以来的编译次数、耗时和缓存占用。</summary>
+    public RoslynScriptCompilationStatistics GetStatistics() => new(
+        Interlocked.Read(ref _count),
+        Interlocked.Read(ref _failedCount),
+        TimeSpan.FromTicks(Interlocked.Read(ref _ticks)),
+        Interlocked.Read(ref _cacheHits),
+        _completedCache.Count,
+        _completedCache.Capacity);
 
     /// <summary>移除已经不再被任何脚本版本使用的编译缓存。</summary>
     /// <param name="revision">待移除的脚本修订。</param>
@@ -72,7 +101,7 @@ internal sealed class RoslynScriptCompiler
             });
         }
 
-        var assemblyName = "DynamicCSharpProgram_" + revision.Substring(0, 16);
+        var assemblyName = AssemblyNamePrefix + revision.Substring(0, 16);
         var analysis = _analysisProvider.GetProject(files, environment, cancellationToken);
         var policyDiagnostics = RoslynScriptSecurityPolicyEvaluator.Evaluate(analysis, environment.SecurityPolicy, cancellationToken);
         if (policyDiagnostics.Any(item => item.Severity == DiagnosticSeverity.Error))

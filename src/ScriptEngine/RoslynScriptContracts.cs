@@ -269,7 +269,7 @@ public sealed class RoslynScriptServiceOptions
             : throw new ArgumentOutOfRangeException(nameof(value));
     }
 
-    /// <summary>同时保留的逻辑脚本热版本槽上限，超出后按最早创建顺序回收。</summary>
+    /// <summary>同时保留的脚本数量上限，运行数据也按这个数量保留；超出后移除最久没有运行的。</summary>
     public int RuntimeSlotCapacity
     {
         get => _runtimeSlotCapacity;
