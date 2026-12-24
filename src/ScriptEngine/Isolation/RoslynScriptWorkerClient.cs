@@ -233,6 +233,7 @@ public static class RoslynScriptWorkerClient
         lines.AddRange(environment.SecurityPolicy.DeniedSymbolPrefixes.Select(item => "S|" + Encode(item)));
         lines.Add("D|" + (environment.ResolveReferenceDependencies ? "1" : "0"));
         lines.Add("A|" + (environment.ValidateReferenceArchitecture ? "1" : "0"));
+        lines.Add("O|" + (RoslynScriptSettings.OptimizeCode ? "1" : "0"));
         File.WriteAllLines(Path.Combine(directory, "request.txt"), lines, new UTF8Encoding(false));
     }
 

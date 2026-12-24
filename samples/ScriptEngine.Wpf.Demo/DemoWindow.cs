@@ -50,6 +50,7 @@ internal sealed class DemoWindow : Window
         commands.Children.Add(_run);
         commands.Children.Add(_stop);
         _editor.ToolbarStart = commands;
+        _editor.ToolbarEnd = CreateSettings();
         _editor.CanEditReferences = true;
         _editor.ReferencePathsChanged += (_, _) =>
         {
@@ -71,6 +72,24 @@ internal sealed class DemoWindow : Window
             _editor.Dispose();
             _service.Dispose();
         };
+    }
+
+    /// <summary>两个全局设置；正式宿主放在自己的设置页里并负责保存。</summary>
+    private static StackPanel CreateSettings()
+    {
+        var breakpoints = new CheckBox { Content = "启用断点", IsChecked = RoslynScriptSettings.BreakpointsEnabled };
+        breakpoints.Click += (_, _) => RoslynScriptSettings.BreakpointsEnabled = breakpoints.IsChecked == true;
+        var optimize = new CheckBox { Content = "编译优化", IsChecked = RoslynScriptSettings.OptimizeCode, ToolTip = "计算更快，但出错时没有行号" };
+        optimize.Click += (_, _) => RoslynScriptSettings.OptimizeCode = optimize.IsChecked == true;
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var item in new[] { breakpoints, optimize })
+        {
+            item.VerticalAlignment = VerticalAlignment.Center;
+            item.Margin = new Thickness(0, 0, 12, 0);
+            item.Focusable = false;
+            panel.Children.Add(item);
+        }
+        return panel;
     }
 
     private void Open(DemoCase next)

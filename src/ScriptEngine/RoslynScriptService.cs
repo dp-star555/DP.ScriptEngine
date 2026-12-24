@@ -587,7 +587,7 @@ public sealed class RoslynScriptService : IDisposable
         {
             var snapshot = CreateSnapshot(environment);
             HostAssemblies.EnsureSameVersion(snapshot.RuntimeReferences.Values);
-            return await _compiler.CompileProjectAsync(files, snapshot, debug, cancellationToken).ConfigureAwait(false);
+            return await _compiler.CompileProjectAsync(files, snapshot, debug, optimize: debug is null && RoslynScriptSettings.OptimizeCode, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

@@ -19,7 +19,7 @@ internal sealed class ScriptBreakpointMargin : AbstractMargin
     {
         _document = document;
         Cursor = Cursors.Arrow;
-        ToolTip = "单击设置断点（F9），运行到这里时打开调试器";
+        ShowEnabled();
     }
 
     /// <summary>点了某一行；参数是从 1 开始的行号。</summary>
@@ -36,6 +36,13 @@ internal sealed class ScriptBreakpointMargin : AbstractMargin
         var source = _document.Text;
         foreach (var breakpoint in breakpoints)
             if (breakpoint.Resolve(source) is { } line) Add(breakpoint, line);
+        InvalidateVisual();
+    }
+
+    /// <summary>断点功能打开或关闭后更新提示和图形。</summary>
+    public void ShowEnabled()
+    {
+        ToolTip = RoslynScriptSettings.BreakpointsEnabled ? "单击设置断点（F9），运行到这里时打开调试器" : "断点已在设置里关闭，运行时不会停下";
         InvalidateVisual();
     }
 
@@ -98,7 +105,7 @@ internal sealed class ScriptBreakpointMargin : AbstractMargin
             var radius = Math.Min(6, height * 0.36);
             var center = new Point(MarginWidth / 2, visual.VisualTop - view.VerticalOffset + height / 2);
             if (hovered) drawingContext.PushOpacity(0.35);
-            if (marker is not null && RoslynScriptDebugging.IsSuspended(marker.Breakpoint))
+            if (!RoslynScriptSettings.BreakpointsEnabled || (marker is not null && RoslynScriptDebugging.IsSuspended(marker.Breakpoint)))
                 drawingContext.DrawEllipse(null, new Pen(Palette.Error, 1.5), center, radius - 0.75, radius - 0.75);
             else
                 drawingContext.DrawEllipse(Palette.Error, null, center, radius, radius);
