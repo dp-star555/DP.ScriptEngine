@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ICSharpCode.AvalonEdit;
+using ICSharpCode.AvalonEdit.Folding;
 using ICSharpCode.AvalonEdit.Rendering;
 using ScriptEngine.Wpf;
 using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
@@ -30,7 +31,7 @@ public sealed class ScriptDiagnosticOverviewTests
     });
 
     [Fact]
-    public void Marks_FollowFoldingAndEditing() => Run(14, editor =>
+    public void Marks_FollowEditing() => Run(14, editor =>
     {
         editor.ShowAnalyzedDiagnostics(new[] { Error(editor, 12) });
         Pump();
@@ -47,6 +48,32 @@ public sealed class ScriptDiagnosticOverviewTests
         // 出错的文字删掉后，波浪线和标记一起消失。
         editor.Replace(error.Start, error.Length, string.Empty);
         Assert.Equal(0, overview.Count);
+    });
+
+    [Fact]
+    public void Marks_FollowFoldingAndClickingOneOpensItsPosition() => Run(1, editor =>
+    {
+        editor.ScriptText = "class A\n{\n    void B()\n    {\n        b();\n        b();\n    }\n}\nclass Wrong\n{\n}";
+        editor.ShowAnalyzedDiagnostics(new[] { Error(editor, 5), Error(editor, 9) });
+        Pump();
+        var (view, overview) = Parts(editor);
+        var before = overview.GetMarkCenter(editor.CurrentDiagnostics[1]);
+
+        var folding = view.GetService(typeof(FoldingManager)) as FoldingManager ?? throw new InvalidOperationException("没有折叠管理器。");
+        folding.AllFoldings.OrderBy(section => section.StartOffset).First().IsFolded = true;
+        Pump();
+
+        Assert.True(overview.GetMarkCenter(editor.CurrentDiagnostics[1]) < before - 3 * view.DefaultLineHeight);
+        Assert.Equal(LineCenter(view, overview, 9), overview.GetMarkCenter(editor.CurrentDiagnostics[1]), 1);
+
+        Assert.Equal(LineCenter(view, overview, 1), overview.GetMarkCenter(editor.CurrentDiagnostics[0]), 1);
+
+        // 点标记附近，跳到最近的一处并展开折叠。
+        overview.RequestNearest(overview.GetMarkCenter(editor.CurrentDiagnostics[1]) + 30);
+        Assert.Equal(editor.CurrentDiagnostics[1].Start, editor.CaretOffset);
+        overview.RequestNearest(0);
+        Assert.Equal(editor.CurrentDiagnostics[0].Start, editor.CaretOffset);
+        Assert.All(folding.AllFoldings, section => Assert.False(section.IsFolded));
     });
 
     [Theory]

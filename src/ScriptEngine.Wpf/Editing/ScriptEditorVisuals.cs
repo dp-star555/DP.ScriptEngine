@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Folding;
 using ICSharpCode.AvalonEdit.Rendering;
 using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
 
@@ -504,6 +505,10 @@ internal sealed class ScriptDiagnosticOverviewBar : FrameworkElement
     {
         var (top, scale) = GetPlacement();
         var line = Math.Max(1, Math.Min(_view.Document.LineCount, diagnostic.Line));
+        // 出错的行折叠起来时，标在还看得见的那一行上。
+        if (_view.GetService(typeof(FoldingManager)) is FoldingManager folding)
+            foreach (var section in folding.GetFoldingsContaining(_view.Document.GetLineByNumber(line).Offset))
+                if (section.IsFolded) line = Math.Min(line, _view.Document.GetLineByOffset(section.StartOffset).LineNumber);
         var center = top + (_view.GetVisualTopByDocumentLine(line) + _view.DefaultLineHeight / 2) * scale;
         return Math.Max(MarkHeight / 2, Math.Min(ActualHeight - MarkHeight / 2, center));
     }
@@ -524,10 +529,12 @@ internal sealed class ScriptDiagnosticOverviewBar : FrameworkElement
     {
         base.OnMouseLeftButtonDown(e);
         if (_diagnostics.Count == 0) return;
-        var y = e.GetPosition(this).Y;
-        DiagnosticRequested?.Invoke(this, _diagnostics.OrderBy(item => Math.Abs(GetMarkCenter(item) - y)).First());
+        RequestNearest(e.GetPosition(this).Y);
         e.Handled = true;
     }
+
+    internal void RequestNearest(double y) =>
+        DiagnosticRequested?.Invoke(this, _diagnostics.OrderBy(item => Math.Abs(GetMarkCenter(item) - y)).First());
 
     /// <summary>内容顶端在概览条里的高度，以及内容高度到概览条的比例。</summary>
     private (double Top, double Scale) GetPlacement()
