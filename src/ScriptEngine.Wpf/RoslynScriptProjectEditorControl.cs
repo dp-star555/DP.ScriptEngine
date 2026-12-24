@@ -288,7 +288,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     public bool TryCloseFile(string fileName, Func<string, bool>? confirmDiscardChanges = null)
     {
         if (_tabs.Items.Count <= 1 || FindPage(fileName) is not { } page) return false;
-        if (page.Editor.IsModified)
+        if (page.IsModified)
         {
             var discard = confirmDiscardChanges?.Invoke(page.FileName)
                           ?? ScriptEditorDialogs.Confirm(this, $"{page.FileName} 有尚未保存的修改。放弃修改并关闭吗？", "关闭脚本文件");

@@ -74,19 +74,11 @@ public static class RoslynScriptReferenceInspector
 
         using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var peReader = new PEReader(stream, PEStreamOptions.LeaveOpen);
-        if (!peReader.HasMetadata)
-            throw new BadImageFormatException($"文件不是托管程序集，不能作为 C# 编译引用：{fullPath}");
-        var metadata = peReader.GetMetadataReader();
-        if (!metadata.IsAssembly)
-            throw new BadImageFormatException($"文件不是托管程序集清单：{fullPath}");
+        var metadata = GetAssemblyMetadata(peReader, fullPath);
 
         var definition = metadata.GetAssemblyDefinition();
         var name = metadata.GetString(definition.Name);
-        var dependencies = metadata.AssemblyReferences
-            .Select(handle => metadata.GetString(metadata.GetAssemblyReference(handle).Name))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(item => item, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var dependencies = GetDependencies(metadata);
         var architecture = GetArchitecture(peReader.PEHeaders);
 
         stream.Position = 0;
@@ -101,7 +93,22 @@ public static class RoslynScriptReferenceInspector
             dependencies);
     }
 
-    private static string GetArchitecture(PEHeaders headers)
+    internal static MetadataReader GetAssemblyMetadata(PEReader peReader, string path)
+    {
+        if (!peReader.HasMetadata)
+            throw new BadImageFormatException($"文件不是托管程序集，不能作为 C# 编译引用：{path}");
+        var metadata = peReader.GetMetadataReader();
+        return metadata.IsAssembly ? metadata : throw new BadImageFormatException($"文件不是托管程序集清单：{path}");
+    }
+
+    internal static IReadOnlyList<string> GetDependencies(MetadataReader metadata) =>
+        metadata.AssemblyReferences
+            .Select(handle => metadata.GetString(metadata.GetAssemblyReference(handle).Name))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(item => item, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    internal static string GetArchitecture(PEHeaders headers)
     {
         var machine = headers.CoffHeader.Machine;
         var corFlags = headers.CorHeader?.Flags ?? 0;

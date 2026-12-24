@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -12,16 +11,13 @@ namespace ScriptEngine.Compilation;
 /// <summary>只负责 Roslyn 编译和入口契约验证；编译阶段不会加载脚本程序集。</summary>
 internal sealed class RoslynScriptCompiler
 {
-    private readonly ConcurrentDictionary<string, RoslynScriptCompilationResult> _completedCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<string> _insertionOrder = new();
+    private readonly BoundedCache<RoslynScriptCompilationResult> _completedCache;
     private readonly RoslynScriptAnalysisProvider _analysisProvider;
-    private readonly int _cacheCapacity;
 
     public RoslynScriptCompiler(RoslynScriptAnalysisProvider analysisProvider, int cacheCapacity)
     {
         _analysisProvider = analysisProvider ?? throw new ArgumentNullException(nameof(analysisProvider));
-        if (cacheCapacity < 1) throw new ArgumentOutOfRangeException(nameof(cacheCapacity));
-        _cacheCapacity = cacheCapacity;
+        _completedCache = new BoundedCache<RoslynScriptCompilationResult>(cacheCapacity);
     }
 
     /// <summary>异步编译脚本项目；给出调试目标时生成供调试器使用的产物。</summary>
@@ -31,29 +27,25 @@ internal sealed class RoslynScriptCompiler
         ScriptDebugTarget? debug,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var revision = environment.ComputeProjectRevision(files);
         if (debug is not null)
             revision = ScriptEnvironmentSnapshot.ComputeHash(
                 revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId)
                 + string.Concat(debug.Breakpoints.Select(item => $"\nBreakpoint={item.Id}:{item.FileName}:{item.Line}")));
-        if (_completedCache.TryGetValue(revision, out var cached)) return cached;
+        if (_completedCache.Get(revision) is { } cached) return cached;
 
         var result = await Task.Run(
             () => CompileCore(files, environment, revision, debug, cancellationToken),
             cancellationToken).ConfigureAwait(false);
-        if (_completedCache.TryAdd(revision, result))
-        {
-            _insertionOrder.Enqueue(revision);
-            TrimCache();
-        }
-        return result;
+        return _completedCache.GetOrAdd(revision, () => result, out _);
     }
 
     /// <summary>移除已经不再被任何脚本版本使用的编译缓存。</summary>
     /// <param name="revision">待移除的脚本修订。</param>
     public void RemoveCachedRevision(string revision)
     {
-        _completedCache.TryRemove(revision, out _);
+        _completedCache.Remove(revision);
         _analysisProvider.Remove(revision);
     }
 
@@ -123,7 +115,7 @@ internal sealed class RoslynScriptCompiler
             entryValidation.EntryTypeName!,
             pe.ToArray(),
             pdb.ToArray(),
-            environment.RuntimeReferencePaths);
+            environment.RuntimeReferences);
         return new RoslynScriptCompilationResult(revision, artifact, diagnostics);
 
         RoslynScriptDiagnostic[] GetSourceDiagnostics() =>
@@ -174,12 +166,6 @@ internal sealed class RoslynScriptCompiler
         return (compilation.WithAssemblyName(assemblyName), embeddedTexts, hidesWarnings);
     }
 
-    private void TrimCache()
-    {
-        while (_completedCache.Count > _cacheCapacity && _insertionOrder.TryDequeue(out var revision))
-            _completedCache.TryRemove(revision, out _);
-    }
-
     private static EntryValidationResult FindEntryType(CSharpCompilation compilation, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -200,6 +186,19 @@ internal sealed class RoslynScriptCompiler
                            && !type.IsAbstract
                            && type.AllInterfaces.Any(item => SymbolEqualityComparer.Default.Equals(item, contract)))
             .ToArray();
+        // 泛型类没有具体类型参数，无法由引擎创建；作为另一个入口类的基类时不算入口。
+        var creatable = candidates.Where(type => !IsGeneric(type)).ToArray();
+        if (candidates.Length > 0 && creatable.Length == 0)
+        {
+            return EntryValidationResult.Failed(new RoslynScriptDiagnostic(
+                "SE0004",
+                DiagnosticSeverity.Error,
+                $"脚本入口 {candidates[0].Name} 不能是泛型类，也不能写在泛型类里面。",
+                0,
+                0,
+                Origin: RoslynScriptDiagnosticOrigin.Infrastructure));
+        }
+        candidates = creatable;
         if (candidates.Length != 1)
         {
             var message = candidates.Length == 0
@@ -232,15 +231,16 @@ internal sealed class RoslynScriptCompiler
         return EntryValidationResult.Succeeded(GetReflectionTypeName(entry));
     }
 
+    private static bool IsGeneric(INamedTypeSymbol? type) => type is not null && (type.IsGenericType || IsGeneric(type.ContainingType));
+
     private static string GetReflectionTypeName(INamedTypeSymbol type)
     {
-        var nestedNames = new Stack<string>();
-        for (var current = type; current is not null; current = current.ContainingType)
-            nestedNames.Push(current.MetadataName);
-        var typeName = string.Join("+", nestedNames);
-        return type.ContainingNamespace is { IsGlobalNamespace: false } containingNamespace
-            ? containingNamespace.ToDisplayString() + "." + typeName
-            : typeName;
+        if (type.ContainingType is { } outer) return GetReflectionTypeName(outer) + "+" + type.MetadataName;
+        // 不用显示名称：命名空间是关键字时显示名称带 @，运行时的名称没有。
+        var name = type.MetadataName;
+        for (var item = type.ContainingNamespace; item is { IsGlobalNamespace: false }; item = item.ContainingNamespace)
+            name = item.MetadataName + "." + name;
+        return name;
     }
 
     private static IEnumerable<INamedTypeSymbol> EnumerateTypes(INamespaceSymbol root)

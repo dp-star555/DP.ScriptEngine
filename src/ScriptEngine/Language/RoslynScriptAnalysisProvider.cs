@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -12,18 +11,17 @@ namespace ScriptEngine.Language;
 /// </summary>
 internal sealed class RoslynScriptAnalysisProvider
 {
-    private readonly ConcurrentDictionary<string, Lazy<RoslynScriptAnalysisSnapshot>> _snapshots = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SyntaxTree> _latestTrees = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentQueue<string> _insertionOrder = new();
-    private readonly int _capacity;
+    private readonly BoundedCache<Lazy<RoslynScriptAnalysisSnapshot>> _snapshots;
+    // 每个快照通常只有一个编辑文件；为多文件项目保留余量。
+    private readonly BoundedCache<SyntaxTree> _latestTrees;
     private long _hits;
     private long _misses;
     private long _incrementalParses;
 
     public RoslynScriptAnalysisProvider(int capacity)
     {
-        if (capacity < 1) throw new ArgumentOutOfRangeException(nameof(capacity));
-        _capacity = capacity;
+        _snapshots = new BoundedCache<Lazy<RoslynScriptAnalysisSnapshot>>(capacity);
+        _latestTrees = new BoundedCache<SyntaxTree>(Math.Max(capacity * 8, 32), StringComparer.OrdinalIgnoreCase);
     }
 
     public RoslynScriptAnalysisSnapshot Get(
@@ -44,12 +42,10 @@ internal sealed class RoslynScriptAnalysisProvider
         var created = new Lazy<RoslynScriptAnalysisSnapshot>(
             () => Create(files, environment, revision),
             LazyThreadSafetyMode.ExecutionAndPublication);
-        var selected = _snapshots.GetOrAdd(revision, created);
+        var selected = _snapshots.GetOrAdd(revision, () => created, out _);
         if (ReferenceEquals(created, selected))
         {
             Interlocked.Increment(ref _misses);
-            _insertionOrder.Enqueue(revision);
-            Trim();
         }
         else
         {
@@ -63,7 +59,7 @@ internal sealed class RoslynScriptAnalysisProvider
         }
         catch
         {
-            _snapshots.TryRemove(revision, out _);
+            _snapshots.Remove(revision);
             throw;
         }
     }
@@ -74,13 +70,12 @@ internal sealed class RoslynScriptAnalysisProvider
         _snapshots.Count,
         Interlocked.Read(ref _incrementalParses));
 
-    public void Remove(string revision) => _snapshots.TryRemove(revision, out _);
+    public void Remove(string revision) => _snapshots.Remove(revision);
 
     public void Clear()
     {
         _snapshots.Clear();
         _latestTrees.Clear();
-        while (_insertionOrder.TryDequeue(out _)) { }
     }
 
     private RoslynScriptAnalysisSnapshot Create(
@@ -92,11 +87,11 @@ internal sealed class RoslynScriptAnalysisProvider
         foreach (var file in files)
         {
             var treeKey = environment.Fingerprint + "|" + file.FileName;
-            _latestTrees.TryGetValue(treeKey, out var previous);
+            var previous = _latestTrees.Get(treeKey);
             if (previous is not null && !string.Equals(previous.GetText().ToString(), file.Source, StringComparison.Ordinal))
                 Interlocked.Increment(ref _incrementalParses);
             var tree = RoslynCompilationFactory.ParseUserSource(file, previous);
-            _latestTrees[treeKey] = tree;
+            _latestTrees.Set(treeKey, tree);
             trees.Add(tree);
         }
         var compilation = RoslynCompilationFactory.Create(
@@ -110,17 +105,6 @@ internal sealed class RoslynScriptAnalysisProvider
             return new RoslynScriptAnalysisDocument(tree.FilePath, tree, root, semanticModel);
         }).ToArray();
         return new RoslynScriptAnalysisSnapshot(revision, compilation, documents);
-    }
-
-    private void Trim()
-    {
-        while (_snapshots.Count > _capacity && _insertionOrder.TryDequeue(out var revision))
-            _snapshots.TryRemove(revision, out _);
-        // 每个快照通常只有一个编辑文件；为多文件项目保留有限余量，避免文件名不断变化造成增长。
-        var treeCapacity = Math.Max(_capacity * 8, 32);
-        if (_latestTrees.Count <= treeCapacity) return;
-        foreach (var key in _latestTrees.Keys.Take(_latestTrees.Count - treeCapacity))
-            _latestTrees.TryRemove(key, out _);
     }
 }
 

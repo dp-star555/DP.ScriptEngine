@@ -119,6 +119,36 @@ public sealed class ScriptBreakpointMarginTests
         string[] Names() => RoslynScriptDebugging.GetBreakpoints(_id).Select(item => $"{item.FileName}:{item.Line}").OrderBy(item => item, StringComparer.Ordinal).ToArray();
     });
 
+    [Theory]
+    [InlineData("added")]
+    [InlineData("renamed")]
+    [InlineData("edited")]
+    [InlineData(null)]
+    public void Project_AsksBeforeClosingAFileWithUnsavedChanges(string? change) => RunInSta(() =>
+    {
+        var editor = new RoslynScriptProjectEditorControl
+        {
+            Project = new RoslynScriptProject { SourceFiles = new[] { new RoslynScriptSourceFile("Program.cs", Source), new RoslynScriptSourceFile("Old.cs", "class Old { }") } }
+        };
+        var window = Show(editor);
+        var file = change == "added" ? "New.cs" : change == "renamed" ? "Renamed.cs" : "Old.cs";
+        if (change == "added") editor.AddFile("New.cs", "class New { }");
+        if (change == "renamed") Assert.True(editor.RenameFile("Old.cs", "Renamed.cs"));
+        if (change == "edited")
+        {
+            editor.SelectFile("Old.cs");
+            editor.ActiveEditor.Replace(0, 0, "// ");
+        }
+        var asked = new List<string>();
+
+        Assert.Equal(change is null, editor.TryCloseFile(file, name => { asked.Add(name); return false; }));
+        Assert.Equal(change is null ? Array.Empty<string>() : new[] { file }, asked);
+        Assert.Equal(change is not null, editor.FileNames.Contains(file));
+        if (change is not null) Assert.True(editor.TryCloseFile(file, _ => true));
+        window.Close();
+        editor.Dispose();
+    });
+
     [Fact]
     public void ClosedEditor_IsNotKeptAliveByTheStaticEvent() => RunInSta(() =>
     {
