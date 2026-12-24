@@ -1,8 +1,9 @@
-using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 #if !NETFRAMEWORK
 using System.Runtime.Loader;
 #endif
+using ScriptEngine.Compilation;
 using ScriptEngine.Debugging;
 
 namespace ScriptEngine.Runtime;
@@ -12,16 +13,10 @@ namespace ScriptEngine.Runtime;
 /// </summary>
 internal sealed class ScriptRuntimeRegistry : IDisposable
 {
-    private readonly ConcurrentDictionary<string, ScriptRuntimeSlot> _slots = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<string> _insertionOrder = new();
-    private readonly int _capacity;
+    private readonly BoundedCache<ScriptRuntimeSlot> _slots;
     private bool _disposed;
 
-    public ScriptRuntimeRegistry(int capacity)
-    {
-        if (capacity < 1) throw new ArgumentOutOfRangeException(nameof(capacity));
-        _capacity = capacity;
-    }
+    public ScriptRuntimeRegistry(int capacity) => _slots = new BoundedCache<ScriptRuntimeSlot>(capacity);
 
     /// <summary>脚本版本完成卸载时发生，供编译缓存同步移除旧产物。</summary>
     public event Action<string>? RevisionUnloaded;
@@ -29,32 +24,31 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
     /// <summary>获取指定脚本和修订的运行租约；给出模块路径时从磁盘加载，供调试器查找符号。</summary>
     public ScriptExecutionLease Acquire(string scriptId, RoslynScriptCompilationArtifact artifact, string? modulePath = null)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(ScriptRuntimeRegistry));
         if (string.IsNullOrWhiteSpace(scriptId)) throw new ArgumentException("脚本标识不能为空。", nameof(scriptId));
-        var created = new ScriptRuntimeSlot(scriptId, OnRevisionUnloaded);
-        var slot = _slots.GetOrAdd(scriptId, created);
-        if (ReferenceEquals(slot, created))
+        while (true)
         {
-            _insertionOrder.Enqueue(scriptId);
-            Trim();
+            if (_disposed) throw new ObjectDisposedException(nameof(ScriptRuntimeRegistry));
+            var slot = _slots.GetOrAdd(scriptId, () => new ScriptRuntimeSlot(scriptId, OnRevisionUnloaded), out var removed);
+            foreach (var item in removed) item.RetireAll();
+            // 取到后又被别的线程移除的运行槽不能再用，否则载入的版本不会卸载。
+            if (slot.Acquire(artifact, modulePath) is { } lease) return lease;
         }
-        return slot.Acquire(artifact, modulePath);
     }
 
     /// <summary>记录脚本最近一次运行的错误；运行成功时传 null 清除。</summary>
     public void SetLastError(string scriptId, ScriptRuntimeError? error)
     {
-        if (_slots.TryGetValue(scriptId, out var slot)) slot.LastError = error;
+        if (_slots.Get(scriptId) is { } slot) slot.LastError = error;
     }
 
     /// <summary>脚本最近一次运行的错误；没有出错或脚本已移除时为 null。</summary>
     public ScriptRuntimeError? GetLastError(string scriptId) =>
-        _slots.TryGetValue(scriptId, out var slot) ? slot.LastError : null;
+        _slots.Get(scriptId)?.LastError;
 
     /// <summary>移除一个脚本的当前热版本；活动执行完成后再实际卸载。</summary>
     public void Remove(string scriptId)
     {
-        if (_slots.TryRemove(scriptId, out var slot)) slot.RetireAll();
+        if (_slots.Remove(scriptId) is { } slot) slot.RetireAll();
     }
 
     /// <summary>释放全部脚本运行槽。</summary>
@@ -62,14 +56,7 @@ internal sealed class ScriptRuntimeRegistry : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (var pair in _slots.ToArray())
-            if (_slots.TryRemove(pair.Key, out var slot)) slot.RetireAll(force: true);
-    }
-
-    private void Trim()
-    {
-        while (_slots.Count > _capacity && _insertionOrder.TryDequeue(out var scriptId))
-            if (_slots.TryRemove(scriptId, out var slot)) slot.RetireAll();
+        foreach (var slot in _slots.Clear()) slot.RetireAll(force: true);
     }
 
     private void OnRevisionUnloaded(string revision) => RevisionUnloaded?.Invoke(revision);
@@ -83,6 +70,7 @@ internal sealed class ScriptRuntimeSlot
     private readonly Action<string> _revisionUnloaded;
     private readonly List<LoadedScriptRevision> _retired = new();
     private LoadedScriptRevision? _current;
+    private bool _closed;
     private volatile ScriptRuntimeError? _lastError;
 
     public ScriptRuntimeSlot(string scriptId, Action<string> revisionUnloaded)
@@ -98,12 +86,14 @@ internal sealed class ScriptRuntimeSlot
         set => _lastError = value;
     }
 
-    public ScriptExecutionLease Acquire(RoslynScriptCompilationArtifact artifact, string? modulePath)
+    /// <summary>取得运行租约；运行槽已经移除时返回 null。</summary>
+    public ScriptExecutionLease? Acquire(RoslynScriptCompilationArtifact artifact, string? modulePath)
     {
         List<LoadedScriptRevision>? unload = null;
         LoadedScriptRevision selected;
         lock (_gate)
         {
+            if (_closed) return null;
             if (_current is not null && string.Equals(_current.Revision, artifact.Revision, StringComparison.Ordinal))
             {
                 selected = _current;
@@ -128,11 +118,13 @@ internal sealed class ScriptRuntimeSlot
         return new ScriptExecutionLease(selected, Release);
     }
 
+    /// <summary>停用运行槽，活动执行结束后卸载全部版本。</summary>
     public void RetireAll(bool force = false)
     {
         List<LoadedScriptRevision> unload;
         lock (_gate)
         {
+            _closed = true;
             if (_current is not null)
             {
                 _current.Retired = true;
@@ -188,12 +180,13 @@ internal sealed class ScriptExecutionLease : IDisposable
         _release = release;
     }
 
+    /// <summary>脚本编译产物的程序集。</summary>
+    public Assembly Assembly => Revision.Assembly;
+
+    private LoadedScriptRevision Revision => _revision ?? throw new ObjectDisposedException(nameof(ScriptExecutionLease));
+
     /// <summary>为本次运行创建全新的脚本实例，避免实例字段污染下一次运行。</summary>
-    public ICSharpProgram CreateProgram()
-    {
-        var revision = _revision ?? throw new ObjectDisposedException(nameof(ScriptExecutionLease));
-        return revision.CreateProgram();
-    }
+    public ICSharpProgram CreateProgram() => Revision.CreateProgram();
 
     public void Dispose()
     {
@@ -245,22 +238,17 @@ internal sealed class LoadedScriptRevision : IDisposable
                 !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), requested));
             if (loaded is not null) return loaded;
             return requested.Name is not null
-                   && artifact.RuntimeReferencePaths.TryGetValue(requested.Name, out var path)
-                   && File.Exists(path)
-                ? Assembly.LoadFrom(path)
+                   && artifact.RuntimeReferences.TryGetValue(requested.Name, out var reference)
+                   && File.Exists(reference.Path)
+                ? Assembly.LoadFrom(reference.Path)
                 : null;
         }
         ResolveEventHandler resolver = ResolveReference;
         AppDomain.CurrentDomain.AssemblyResolve += resolver;
         try
         {
-            foreach (var path in artifact.RuntimeReferencePaths.Values.Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                var referenceName = AssemblyName.GetAssemblyName(path);
-                var alreadyLoaded = AppDomain.CurrentDomain.GetAssemblies().Any(item =>
-                    !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), referenceName));
-                if (!alreadyLoaded) Assembly.LoadFrom(path);
-            }
+            foreach (var reference in artifact.RuntimeReferences.Values)
+                if (HostAssemblies.Find(reference.Name) is null) Assembly.LoadFrom(reference.Path);
             var assembly = modulePath is null
                 ? Assembly.Load(artifact.AssemblyBytes, artifact.PdbBytes)
                 : Assembly.LoadFile(modulePath);
@@ -273,7 +261,7 @@ internal sealed class LoadedScriptRevision : IDisposable
             throw;
         }
 #else
-        var context = new CollectibleScriptLoadContext(artifact.RuntimeReferencePaths);
+        var context = new CollectibleScriptLoadContext(artifact.RuntimeReferences);
         try
         {
             var assembly = modulePath is null
@@ -284,7 +272,7 @@ internal sealed class LoadedScriptRevision : IDisposable
         }
         catch
         {
-            context.Unload();
+            context.Release();
             throw;
         }
 #endif
@@ -299,11 +287,22 @@ internal sealed class LoadedScriptRevision : IDisposable
     }
 #endif
 
+    public Assembly Assembly => ProgramType.Assembly;
+
+    private Type ProgramType => _programType ?? throw new ObjectDisposedException(nameof(LoadedScriptRevision));
+
     public ICSharpProgram CreateProgram()
     {
-        var type = _programType ?? throw new ObjectDisposedException(nameof(LoadedScriptRevision));
-        return Activator.CreateInstance(type) as ICSharpProgram
-            ?? throw new InvalidOperationException($"无法创建脚本入口类型：{type.FullName}。");
+        try
+        {
+            return (ICSharpProgram)Activator.CreateInstance(ProgramType)!;
+        }
+        catch (TargetInvocationException exception) when (exception.InnerException is not null)
+        {
+            // 反射把脚本构造函数的异常包了一层；与其他脚本异常一样原样抛出。
+            ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
+            throw;
+        }
     }
 
     public void Dispose()
@@ -316,7 +315,7 @@ internal sealed class LoadedScriptRevision : IDisposable
 #else
         var context = _loadContext;
         _loadContext = null;
-        context?.Unload();
+        context?.Release();
 #endif
     }
 
@@ -336,26 +335,21 @@ internal sealed class LoadedScriptRevision : IDisposable
 /// <summary>现代 .NET 中按脚本修订隔离并支持协作卸载的程序集加载上下文。</summary>
 internal sealed class CollectibleScriptLoadContext : AssemblyLoadContext
 {
-    private readonly IReadOnlyDictionary<string, string> _runtimeReferencePaths;
+    private readonly IReadOnlyDictionary<string, ScriptReferenceContext> _references;
+    private bool _released;
 
-    public CollectibleScriptLoadContext(IReadOnlyDictionary<string, string> runtimeReferencePaths)
-        : base(isCollectible: true)
+    public CollectibleScriptLoadContext(IReadOnlyDictionary<string, RuntimeReference> references)
+        : base(isCollectible: true) => _references = ScriptReferenceContext.Acquire(references);
+
+    /// <summary>开始卸载，并归还引用的 DLL。</summary>
+    public void Release()
     {
-        _runtimeReferencePaths = runtimeReferencePaths;
+        if (_released) return;
+        _released = true;
+        Unload();
+        ScriptReferenceContext.Release(_references.Values);
     }
 
-    protected override Assembly? Load(AssemblyName assemblyName)
-    {
-        // 契约和宿主已加载程序集必须共享类型身份，否则 HostContext 强类型转换会失败。
-        var shared = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item =>
-            !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), assemblyName));
-        if (shared is not null) return shared;
-
-        if (assemblyName.Name is not null
-            && _runtimeReferencePaths.TryGetValue(assemblyName.Name, out var path)
-            && File.Exists(path))
-            return LoadFromAssemblyPath(path);
-        return null;
-    }
+    protected override Assembly? Load(AssemblyName assemblyName) => ScriptReferenceContext.Resolve(assemblyName, _references);
 }
 #endif

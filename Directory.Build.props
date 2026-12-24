@@ -9,7 +9,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>1.4.0</Version>
+    <Version>1.4.1</Version>
     <Authors>DP</Authors>
   </PropertyGroup>
 </Project>

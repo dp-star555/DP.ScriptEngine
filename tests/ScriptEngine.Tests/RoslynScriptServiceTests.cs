@@ -1,4 +1,5 @@
 using ScriptEngine;
+using ScriptEngine.Compilation;
 
 namespace ScriptEngine.Tests;
 
@@ -759,6 +760,106 @@ public sealed class CounterProgram : ICSharpProgram
     }
 }
 """;
+
+    [Fact]
+    public async Task CanceledBeforeStart_NeverEntersTheScript()
+    {
+        using var service = new RoslynScriptService();
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        using var output = new StringWriter();
+        var environment = new RoslynScriptEnvironment { Output = output };
+        var source = CounterProgramSource("context.Output.Write(\"moved\"); return 1;")
+            .Replace("private static int _counter;", "public CounterProgram() => Created++; public static int Created;");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ExecuteAsync("stop", source, environment: environment, cancellationToken: canceled.Token));
+        await service.ExecuteAsync("stop", source, environment: environment);
+        Assert.Equal("moved", output.ToString());
+
+        // 已经编译并加载过，也不能再进入脚本。
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ExecuteAsync("stop", source, environment: environment, cancellationToken: canceled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.CompileProgramAsync(source, environment, canceled.Token));
+        Assert.Equal("moved", output.ToString());
+        Assert.Null(service.GetLastRuntimeError("stop", source));
+    }
+
+    [Fact]
+    public async Task CanceledInConstructor_DoesNotStartExecution()
+    {
+        using var service = new RoslynScriptService();
+        using var output = new StringWriter();
+        using var stop = new CancellationTokenSource();
+        StopFromScript = stop;
+        var source = CounterProgramSource("context.Output.Write(\"moved\"); return 1;")
+            .Replace("private static int _counter;", $"public CounterProgram() => {typeof(RoslynScriptServiceTests).FullName}.StopFromScript!.Cancel();");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ExecuteAsync(
+            "stop", source, environment: new RoslynScriptEnvironment { Output = output, References = new[] { typeof(RoslynScriptServiceTests).Assembly } }, cancellationToken: stop.Token));
+
+        Assert.Equal(string.Empty, output.ToString());
+    }
+
+    public static CancellationTokenSource? StopFromScript { get; set; }
+
+    [Theory]
+    [InlineData("public class A<T> : ICSharpProgram { BODY }", "SE0004")]
+    [InlineData("public class Outer<T> { public class A : ICSharpProgram { BODY } }", "SE0004")]
+    [InlineData("public class Base<T> : ICSharpProgram { BODY } public class A : Base<int> { }", null)]
+    [InlineData("public class Outer { public class A : ICSharpProgram { BODY } }", null)]
+    [InlineData("namespace @event { class A : ICSharpProgram { public A() { } BODY } }", null)]
+    [InlineData("file class A : ICSharpProgram { BODY }", null)]
+    public async Task EntryType_IsRunnableWheneverItCompiles(string declaration, string? errorId)
+    {
+        using var service = new RoslynScriptService();
+        var source = "using ScriptEngine;\nusing System.Threading;\nusing System.Threading.Tasks;\n"
+            + declaration.Replace("BODY", "public ValueTask<object?> ExecuteAsync(CSharpProgramContext context, CancellationToken cancellationToken) => new(1);");
+
+        var result = await service.ExecuteAsync("entry", source, hostContext: null);
+
+        if (errorId is null) Assert.Equal(1, result.ReturnValue);
+        else Assert.Equal(errorId, Assert.Single(result.Diagnostics).Id);
+    }
+
+    [Fact]
+    public async Task Caches_DoNotGrowWhenOneScriptKeepsChanging()
+    {
+        var evicted = new List<int>();
+        var cache = new BoundedCache<object>(2);
+        for (var index = 0; index < 100; index++)
+        {
+            cache.GetOrAdd("a" + index, () => index, out var removed);
+            evicted.AddRange(removed.Cast<int>());
+            if (index % 2 == 0) cache.Remove("a" + index);
+        }
+        Assert.InRange(cache.Count, 1, 2);
+        Assert.Equal(100, evicted.Count + 50 + cache.Count);
+
+        // 刚用过的留下，最久没用的先移除。
+        cache.Clear();
+        cache.Set("hot", 1);
+        cache.Set("cold", 2);
+        Assert.NotNull(cache.Get("hot"));
+        cache.Set("new", 3);
+        Assert.NotNull(cache.Get("hot"));
+        Assert.Null(cache.Get("cold"));
+
+        using var service = new RoslynScriptService(new RoslynScriptServiceOptions { RuntimeSlotCapacity = 2, CompilationCacheCapacity = 2, AnalysisCacheCapacity = 2 });
+        for (var index = 0; index < 12; index++)
+            Assert.Equal(index, (await service.ExecuteAsync("s" + index % 3, CounterProgramSource($"return {index};"), hostContext: null)).ReturnValue);
+        Assert.InRange(service.GetCacheStatistics().EntryCount, 1, 2);
+    }
+
+    [Fact]
+    public async Task ManyScriptsBeyondCapacity_RunConcurrently()
+    {
+        using var service = new RoslynScriptService(new RoslynScriptServiceOptions { RuntimeSlotCapacity = 2 });
+        var sources = Enumerable.Range(0, 6).Select(index => CounterProgramSource($"await Task.Yield(); return {index};")).ToArray();
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 600).Select(index => Task.Run(async () =>
+            (int)(await service.ExecuteAsync("s" + index % 6, sources[index % 6], hostContext: null)).ReturnValue! == index % 6)));
+
+        Assert.All(results, Assert.True);
+    }
 
     [Fact]
     public void ReferenceInspector_ReadsManagedMetadataWithoutLoadingDll()

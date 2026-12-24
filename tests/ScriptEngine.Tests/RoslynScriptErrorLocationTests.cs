@@ -29,6 +29,26 @@ public sealed class RoslynScriptErrorLocationTests
         Assert.Equal(expected, location.Line);
     }
 
+    [Theory]
+    [InlineData("public A()\n{\n    int.Parse(\"x\"); // 出错\n}", typeof(FormatException))]
+    [InlineData("private readonly int _value = int.Parse(\"x\"); // 出错", typeof(FormatException))]
+    [InlineData("private static readonly int Value = int.Parse(\"x\"); // 出错\nstatic A() { }", typeof(TypeInitializationException))]
+    [InlineData("public A()\n{\n    while (true) // 出错\n    {\n    }\n}", typeof(ScriptLoopStoppedException))]
+    public async Task Find_CoversCreatingTheScriptObject(string member, Type exceptionType)
+    {
+        using var service = new RoslynScriptService(new RoslynScriptServiceOptions { LoopStopDelay = TimeSpan.FromMilliseconds(50) });
+        var source = "using ScriptEngine;\nusing System.Threading;\nusing System.Threading.Tasks;\npublic class A : ICSharpProgram\n{\n" + member
+            + "\npublic ValueTask<object?> ExecuteAsync(CSharpProgramContext context, CancellationToken cancellationToken) => new(1);\n}";
+        Assert.True((await service.CompileProgramAsync(source)).Success);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+
+        var exception = await Assert.ThrowsAsync(exceptionType, () => service.ExecuteAsync("create", source, cancellationToken: timeout.Token));
+
+        var expected = Array.FindIndex(source.Split('\n'), item => item.Contains("// 出错")) + 1;
+        Assert.Equal(expected, RoslynScriptErrorLocation.Find(exception)?.Line);
+        Assert.Equal(expected, service.GetLastRuntimeError("create", source)?.Line);
+    }
+
     [Fact]
     public async Task Find_IsStillAccurateAfterManyRuns()
     {

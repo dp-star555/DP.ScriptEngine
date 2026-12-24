@@ -348,7 +348,7 @@ public sealed class RoslynScriptCompilationArtifact
         string entryTypeName,
         byte[] assemblyBytes,
         byte[] pdbBytes,
-        IReadOnlyDictionary<string, string> runtimeReferencePaths)
+        IReadOnlyDictionary<string, Runtime.RuntimeReference> runtimeReferences)
     {
         ArtifactId = artifactId;
         Revision = revision;
@@ -356,7 +356,7 @@ public sealed class RoslynScriptCompilationArtifact
         EntryTypeName = entryTypeName;
         AssemblyBytes = assemblyBytes;
         PdbBytes = pdbBytes;
-        RuntimeReferencePaths = runtimeReferencePaths;
+        RuntimeReferences = runtimeReferences;
     }
 
     /// <summary>由源码、编译配置和全部引用内容共同决定的产物标识。</summary>
@@ -377,8 +377,8 @@ public sealed class RoslynScriptCompilationArtifact
     /// <summary>与 PE 匹配的便携式 PDB 字节。</summary>
     public byte[] PdbBytes { get; }
 
-    /// <summary>按简单程序集名称索引的运行时私有依赖路径。</summary>
-    internal IReadOnlyDictionary<string, string> RuntimeReferencePaths { get; }
+    /// <summary>运行时可能需要加载的引用，按程序集名称索引。</summary>
+    internal IReadOnlyDictionary<string, Runtime.RuntimeReference> RuntimeReferences { get; }
 }
 
 /// <summary>脚本编译结果。</summary>

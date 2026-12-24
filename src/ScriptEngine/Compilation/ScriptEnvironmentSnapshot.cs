@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -7,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using ScriptEngine.Language;
+using ScriptEngine.Runtime;
 
 namespace ScriptEngine.Compilation;
 
@@ -18,23 +18,20 @@ internal sealed class ScriptEnvironmentSnapshot
 {
     private static readonly Lazy<PlatformReferenceSet> PlatformReferences = new(CreatePlatformReferences, LazyThreadSafetyMode.ExecutionAndPublication);
     private const int ReferenceCacheCapacity = 512;
-    private static readonly ConcurrentDictionary<string, FileHashCacheEntry> FileHashes = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, ReferenceMetadataCacheEntry> ReferenceMetadata = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, EmbeddedReference> EmbeddedReferenceMetadata = new(StringComparer.Ordinal);
-    private static readonly ConcurrentQueue<string> FileHashOrder = new();
-    private static readonly ConcurrentQueue<string> ReferenceMetadataOrder = new();
-    private static readonly ConcurrentQueue<string> EmbeddedReferenceOrder = new();
+    private static readonly BoundedCache<FileHashCacheEntry> FileHashes = new(ReferenceCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    private static readonly BoundedCache<ReferenceMetadataCacheEntry> ReferenceMetadata = new(ReferenceCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    private static readonly BoundedCache<EmbeddedReference> EmbeddedReferenceMetadata = new(ReferenceCacheCapacity);
 
     private ScriptEnvironmentSnapshot(
         IReadOnlyList<string> imports,
         IReadOnlyList<MetadataReference> metadataReferences,
-        IReadOnlyDictionary<string, string> runtimeReferencePaths,
+        IReadOnlyDictionary<string, RuntimeReference> runtimeReferences,
         RoslynScriptSecurityPolicy securityPolicy,
         string fingerprint)
     {
         Imports = imports;
         MetadataReferences = metadataReferences;
-        RuntimeReferencePaths = runtimeReferencePaths;
+        RuntimeReferences = runtimeReferences;
         SecurityPolicy = securityPolicy;
         Fingerprint = fingerprint;
     }
@@ -45,8 +42,8 @@ internal sealed class ScriptEnvironmentSnapshot
     /// <summary>Roslyn 编译和语言分析共用的元数据引用。</summary>
     public IReadOnlyList<MetadataReference> MetadataReferences { get; }
 
-    /// <summary>运行时需要从私有位置解析的非平台程序集。</summary>
-    public IReadOnlyDictionary<string, string> RuntimeReferencePaths { get; }
+    /// <summary>运行时可能需要加载的引用，按程序集名称索引。</summary>
+    public IReadOnlyDictionary<string, RuntimeReference> RuntimeReferences { get; }
 
     /// <summary>应用于当前编译的静态符号访问策略。</summary>
     public RoslynScriptSecurityPolicy SecurityPolicy { get; }
@@ -80,7 +77,7 @@ internal sealed class ScriptEnvironmentSnapshot
         if (environment.ValidateReferenceArchitecture)
             ValidateArchitectures(explicitReferencePaths);
         var resolvedReferencePaths = environment.ResolveReferenceDependencies
-            ? ResolvePrivateDependencies(explicitReferencePaths, platform.AssemblyNames)
+            ? ResolvePrivateDependencies(explicitReferencePaths, platform.Assemblies)
             : explicitReferencePaths;
 
         var referenceAssemblies = environment.References
@@ -131,18 +128,18 @@ internal sealed class ScriptEnvironmentSnapshot
         var metadataReferences = platform.MetadataReferences
             .Concat(additionalReferences
                 .Where(reference => !platform.PathSet.Contains(reference.Path))
-                .Select(reference => GetReferenceMetadata(reference).MetadataReference))
+                .Select(reference => GetReferenceMetadata(reference.Path).MetadataReference))
             .Concat(embeddedReferences.Select(reference => reference.MetadataReference))
             .ToArray();
 
-        var runtimeReferences = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var explicitPaths = new HashSet<string>(explicitReferencePaths, StringComparer.OrdinalIgnoreCase);
+        var runtimeReferences = new Dictionary<string, RuntimeReference>(StringComparer.OrdinalIgnoreCase);
         foreach (var reference in additionalReferences)
         {
-            var assemblyName = GetReferenceMetadata(reference).AssemblyName;
-            if (runtimeReferences.TryGetValue(assemblyName, out var existing)
-                && !string.Equals(existing, reference.Path, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException($"脚本引用中存在同名程序集冲突：{assemblyName}。\n{existing}\n{reference.Path}");
-            runtimeReferences[assemblyName] = reference.Path;
+            var runtime = GetReferenceMetadata(reference.Path).Runtime;
+            if (runtimeReferences.TryGetValue(runtime.Name, out var existing))
+                throw new InvalidOperationException($"脚本引用中存在同名程序集冲突：{runtime.Name}。\n{existing.Path}\n{reference.Path}");
+            runtimeReferences[runtime.Name] = runtime with { IsExplicit = explicitPaths.Contains(reference.Path) };
         }
 
         return new ScriptEnvironmentSnapshot(
@@ -166,6 +163,10 @@ internal sealed class ScriptEnvironmentSnapshot
         }
         return ComputeHash(material.ToString());
     }
+
+    /// <summary>程序自带的程序集（.NET 和程序目录里随程序发布的 DLL）；没有时返回 null。</summary>
+    public static RuntimeReference? FindPlatformAssembly(string name) =>
+        PlatformReferences.Value.Assemblies.TryGetValue(name, out var assembly) ? assembly.Value : null;
 
     private static PlatformReferenceSet CreatePlatformReferences()
     {
@@ -196,40 +197,39 @@ internal sealed class ScriptEnvironmentSnapshot
         // 平台引用在进程生命周期内不会变化，内容指纹和 Roslyn 元数据对象都只创建一次。
         var fingerprintMaterial = string.Join("\n", normalized.Select(path => path + ":" + GetFileHash(path)));
         var metadataReferences = normalized.Select(path => MetadataReference.CreateFromFile(path, documentation: ReferenceDocumentation.Find(path))).ToArray();
-        var assemblyNames = normalized
-            .Select(path => AssemblyName.GetAssemblyName(path).Name)
-            .Where(name => !string.IsNullOrWhiteSpace(name))
-            .Cast<string>()
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var assemblies = new Dictionary<string, Lazy<RuntimeReference>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in normalized)
+            assemblies[AssemblyName.GetAssemblyName(path).Name!] = new Lazy<RuntimeReference>(() => RuntimeReference.Read(path, GetFileHash(path)));
         return new PlatformReferenceSet(
             metadataReferences,
             new HashSet<string>(normalized, StringComparer.OrdinalIgnoreCase),
-            assemblyNames,
+            assemblies,
             ComputeHash(fingerprintMaterial));
     }
 
     private static IReadOnlyList<string> ResolvePrivateDependencies(
         IReadOnlyList<string> explicitPaths,
-        ISet<string> platformAssemblyNames)
+        IReadOnlyDictionary<string, Lazy<RuntimeReference>> platformAssemblies)
     {
         var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>(explicitPaths);
         while (queue.Count > 0)
         {
             var path = Path.GetFullPath(queue.Dequeue());
-            var info = RoslynScriptReferenceInspector.Inspect(path);
-            if (resolved.TryGetValue(info.AssemblyName, out var existing))
+            // 每次执行都会走到这里；文件没变时不重新读取。
+            var info = GetReferenceMetadata(path).Runtime;
+            if (resolved.TryGetValue(info.Name, out var existing))
             {
                 if (!string.Equals(existing, path, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"脚本引用中存在同名程序集冲突：{info.AssemblyName}。\n{existing}\n{path}");
+                    throw new InvalidOperationException($"脚本引用中存在同名程序集冲突：{info.Name}。\n{existing}\n{path}");
                 continue;
             }
-            resolved[info.AssemblyName] = path;
+            resolved[info.Name] = path;
             var directory = Path.GetDirectoryName(path);
             if (directory is null) continue;
             foreach (var dependency in info.Dependencies)
             {
-                if (platformAssemblyNames.Contains(dependency) || resolved.ContainsKey(dependency)) continue;
+                if (platformAssemblies.ContainsKey(dependency) || resolved.ContainsKey(dependency)) continue;
                 var candidate = Path.Combine(directory, dependency + ".dll");
                 if (File.Exists(candidate)) queue.Enqueue(candidate);
             }
@@ -242,7 +242,7 @@ internal sealed class ScriptEnvironmentSnapshot
         var expected = Environment.Is64BitProcess ? "x64" : "x86";
         foreach (var path in paths)
         {
-            var info = RoslynScriptReferenceInspector.Inspect(path);
+            var info = GetReferenceMetadata(path).Runtime;
             if (info.Architecture is "AnyCPU" or "I386" || string.Equals(info.Architecture, expected, StringComparison.OrdinalIgnoreCase))
                 continue;
             throw new BadImageFormatException(
@@ -284,7 +284,7 @@ internal sealed class ScriptEnvironmentSnapshot
     {
         var identity = (assembly.FullName ?? assembly.GetName().Name ?? "EmbeddedAssembly")
                        + ":" + assembly.ManifestModule.ModuleVersionId;
-        if (EmbeddedReferenceMetadata.TryGetValue(identity, out var cached)) return cached;
+        if (EmbeddedReferenceMetadata.Get(identity) is { } cached) return cached;
 #if NETFRAMEWORK
         throw new InvalidOperationException($"无法从无文件位置的程序集创建脚本引用：{assembly.FullName}");
 #else
@@ -298,9 +298,7 @@ internal sealed class ScriptEnvironmentSnapshot
                 identity,
                 ToHex(sha256.ComputeHash(bytes)),
                 MetadataReference.CreateFromImage(ImmutableArray.CreateRange(bytes)));
-            EmbeddedReferenceMetadata[identity] = created;
-            EmbeddedReferenceOrder.Enqueue(identity);
-            TrimCache(EmbeddedReferenceMetadata, EmbeddedReferenceOrder);
+            EmbeddedReferenceMetadata.Set(identity, created);
             return created;
         }
 #endif
@@ -311,7 +309,7 @@ internal sealed class ScriptEnvironmentSnapshot
         var info = new FileInfo(path);
         info.Refresh();
         var key = Path.GetFullPath(path);
-        if (FileHashes.TryGetValue(key, out var cached)
+        if (FileHashes.Get(key) is { } cached
             && cached.Length == info.Length
             && cached.LastWriteUtcTicks == info.LastWriteTimeUtc.Ticks)
             return cached.Hash;
@@ -319,36 +317,22 @@ internal sealed class ScriptEnvironmentSnapshot
         using var stream = new FileStream(key, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var sha256 = SHA256.Create();
         var hash = ToHex(sha256.ComputeHash(stream));
-        FileHashes[key] = new FileHashCacheEntry(info.Length, info.LastWriteTimeUtc.Ticks, hash);
-        FileHashOrder.Enqueue(key);
-        TrimCache(FileHashes, FileHashOrder);
+        FileHashes.Set(key, new FileHashCacheEntry(info.Length, info.LastWriteTimeUtc.Ticks, hash));
         return hash;
     }
 
-    private static ReferenceMetadataCacheEntry GetReferenceMetadata(ReferenceFile reference)
+    private static ReferenceMetadataCacheEntry GetReferenceMetadata(string path)
     {
-        if (ReferenceMetadata.TryGetValue(reference.Path, out var cached)
-            && string.Equals(cached.Hash, reference.Hash, StringComparison.Ordinal))
+        var hash = GetFileHash(path);
+        if (ReferenceMetadata.Get(path) is { } cached
+            && string.Equals(cached.Runtime.Hash, hash, StringComparison.Ordinal))
             return cached;
 
-        var assemblyName = AssemblyName.GetAssemblyName(reference.Path).Name
-            ?? throw new InvalidOperationException($"无法读取脚本引用程序集名称：{reference.Path}");
         var created = new ReferenceMetadataCacheEntry(
-            reference.Hash,
-            MetadataReference.CreateFromFile(reference.Path, documentation: ReferenceDocumentation.Find(reference.Path)),
-            assemblyName);
-        ReferenceMetadata[reference.Path] = created;
-        ReferenceMetadataOrder.Enqueue(reference.Path);
-        TrimCache(ReferenceMetadata, ReferenceMetadataOrder);
+            MetadataReference.CreateFromFile(path, documentation: ReferenceDocumentation.Find(path)),
+            RuntimeReference.Read(path, hash));
+        ReferenceMetadata.Set(path, created);
         return created;
-    }
-
-    private static void TrimCache<T>(
-        ConcurrentDictionary<string, T> cache,
-        ConcurrentQueue<string> order)
-    {
-        while (cache.Count > ReferenceCacheCapacity && order.TryDequeue(out var key))
-            cache.TryRemove(key, out _);
     }
 
     internal static string ComputeHash(string value)
@@ -367,14 +351,11 @@ internal sealed class ScriptEnvironmentSnapshot
     private sealed record PlatformReferenceSet(
         IReadOnlyList<MetadataReference> MetadataReferences,
         HashSet<string> PathSet,
-        HashSet<string> AssemblyNames,
+        IReadOnlyDictionary<string, Lazy<RuntimeReference>> Assemblies,
         string Fingerprint);
     private sealed record ReferenceFile(string Path, string Hash);
     private sealed record EmbeddedReference(string Identity, string Hash, MetadataReference MetadataReference);
-    private sealed record ReferenceMetadataCacheEntry(
-        string Hash,
-        MetadataReference MetadataReference,
-        string AssemblyName);
+    private sealed record ReferenceMetadataCacheEntry(MetadataReference MetadataReference, RuntimeReference Runtime);
     private sealed record FileHashCacheEntry(long Length, long LastWriteUtcTicks, string Hash);
 
     private sealed class AssemblyIdentityComparer : IEqualityComparer<Assembly>

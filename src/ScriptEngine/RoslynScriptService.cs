@@ -503,29 +503,11 @@ public sealed class RoslynScriptService : IDisposable
         ScriptSourceFormatter.GetChanges(source ?? string.Empty, indentSize);
 
     /// <summary>读取源码中的 using 项；普通、static、别名和 global using 均会保留语义。</summary>
-    public static IReadOnlyList<string> GetUsings(string? source) =>
-        CSharpSyntaxTree.ParseText(source ?? string.Empty)
-            .GetCompilationUnitRoot()
-            .Usings
-            .Select(FormatUsingEntry)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+    public static IReadOnlyList<string> GetUsings(string? source) => UsingDirectiveEditor.GetEntries(source ?? string.Empty);
 
-    /// <summary>替换源码的 using 区域，不重新格式化用户正文。</summary>
-    public static string SetUsings(string? source, IEnumerable<string> namespaces)
-    {
-        var root = CSharpSyntaxTree.ParseText(source ?? string.Empty).GetCompilationUnitRoot();
-        var directives = namespaces
-            .Select(item => item?.Trim() ?? string.Empty)
-            .Where(item => item.Length > 0)
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(item => item.StartsWith("global ", StringComparison.Ordinal) ? 0 : 1)
-            .ThenBy(item => item, StringComparer.Ordinal)
-            .Select(ParseUsingEntry)
-            .Select(item => item.WithTrailingTrivia(SyntaxFactory.EndOfLine(Environment.NewLine)))
-            .ToArray();
-        return root.WithUsings(SyntaxFactory.List(directives)).ToFullString();
-    }
+    /// <summary>把源码开头的 using 换成给出的项；只增删有变化的行，注释和预处理指令保持原样。</summary>
+    public static string SetUsings(string? source, IEnumerable<string> namespaces) =>
+        UsingDirectiveEditor.SetEntries(source ?? string.Empty, namespaces);
 
     /// <summary>点某一行下断点时实际停下的行：空行、花括号等处移到后面第一条语句；这里没有可停的语句时返回 null。</summary>
     /// <param name="source">单个文件的源码。</param>
@@ -563,6 +545,7 @@ public sealed class RoslynScriptService : IDisposable
         try
         {
             var snapshot = CreateSnapshot(environment);
+            HostAssemblies.EnsureSameVersion(snapshot.RuntimeReferences.Values);
             return await _compiler.CompileProjectAsync(files, snapshot, debug, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -600,7 +583,6 @@ public sealed class RoslynScriptService : IDisposable
             scriptId ?? "anonymous:" + compilation.Revision,
             compilation.Artifact,
             published?.ModulePath);
-        var program = lease.CreateProgram();
         var context = new CSharpProgramContext(
             hostContext,
             environment.Services,
@@ -608,6 +590,10 @@ public sealed class RoslynScriptService : IDisposable
         using var loopGuard = ScriptLoopGuard.Enter(cancellationToken, _loopStopDelay);
         try
         {
+            // 编译和加载期间可能已经请求停止；进入脚本前再确认，避免停止后仍发出设备动作。
+            cancellationToken.ThrowIfCancellationRequested();
+            var program = lease.CreateProgram();
+            cancellationToken.ThrowIfCancellationRequested();
             var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
             if (scriptId is not null) _runtimeRegistry.SetLastError(scriptId, null);
             if (debug is not null && RoslynScriptDebugging.GetSuspendedWarning(debug) is { } suspended)
@@ -618,7 +604,7 @@ public sealed class RoslynScriptService : IDisposable
                                              || !cancellationToken.IsCancellationRequested)
         {
             var location = RoslynScriptErrorLocation.Capture(
-                exception, program.GetType().Assembly, compilation.Artifact.PdbBytes, files, debug);
+                exception, lease.Assembly, compilation.Artifact.PdbBytes, files, debug);
             if (scriptId is not null)
                 _runtimeRegistry.SetLastError(scriptId, location is null ? null : new ScriptRuntimeError(exception, location, files));
             throw;
@@ -706,32 +692,6 @@ public sealed class RoslynScriptService : IDisposable
         0,
         0,
         Origin: RoslynScriptDiagnosticOrigin.Infrastructure);
-
-    private static string FormatUsingEntry(UsingDirectiveSyntax item)
-    {
-        var prefix = item.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword) ? "global " : string.Empty;
-        if (item.Alias is not null) return prefix + item.Alias.Name + " = " + item.Name;
-        if (item.StaticKeyword.IsKind(SyntaxKind.StaticKeyword)) return prefix + "static " + item.Name;
-        return prefix + item.Name;
-    }
-
-    private static UsingDirectiveSyntax ParseUsingEntry(string entry)
-    {
-        var text = entry.Trim();
-        string source;
-        if (text.StartsWith("global using ", StringComparison.Ordinal))
-            source = text.EndsWith(";", StringComparison.Ordinal) ? text : text + ";";
-        else if (text.StartsWith("global ", StringComparison.Ordinal))
-            source = "global using " + text.Substring("global ".Length) + ";";
-        else if (text.StartsWith("using ", StringComparison.Ordinal))
-            source = text.EndsWith(";", StringComparison.Ordinal) ? text : text + ";";
-        else
-            source = "using " + text.TrimEnd(';') + ";";
-        var root = CSharpSyntaxTree.ParseText(source).GetCompilationUnitRoot();
-        if (root.Usings.Count != 1 || root.ContainsDiagnostics)
-            throw new FormatException($"无效的 using 项：{entry}");
-        return root.Usings[0].WithoutTrivia();
-    }
 
     private void ThrowIfDisposed()
     {
