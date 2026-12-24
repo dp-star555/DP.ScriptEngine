@@ -34,6 +34,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private readonly ScriptBraceRenderer _braceRenderer = new();
     private readonly ScriptMarkRenderer _occurrences;
     private readonly ScriptMarkRenderer _matches;
+    private readonly ScriptToolbar _toolbar;
     private readonly ScriptStatusBar _statusBar = new();
     private readonly ScriptFindBar _findBar;
     private readonly FoldingManager _folding;
@@ -114,9 +115,12 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.LeftMargins.Insert(0, _breakpoints);
         ScriptId = null;
         _findBar = new ScriptFindBar(this);
+        _toolbar = new ScriptToolbar(() => this, EditReferences);
         var layout = new DockPanel();
+        DockPanel.SetDock(_toolbar, Dock.Top);
         DockPanel.SetDock(_overview, Dock.Right);
         DockPanel.SetDock(_statusBar, Dock.Bottom);
+        layout.Children.Add(_toolbar);
         layout.Children.Add(_statusBar);
         layout.Children.Add(_overview);
         var code = new Grid();
@@ -173,6 +177,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.Document.UndoStack.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(UndoStack.IsOriginalFile)) ModifiedChanged?.Invoke(this, EventArgs.Empty);
+            else if (e.PropertyName is nameof(UndoStack.CanUndo) or nameof(UndoStack.CanRedo)) OnUndoStateChanged();
         };
         _editor.TextArea.TextEntering += OnTextEntering;
         _editor.TextArea.TextEntered += OnTextEntered;
@@ -236,6 +241,12 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     /// <summary>文档进入或离开已保存状态时发生。</summary>
     public event EventHandler? ModifiedChanged;
+
+    /// <summary>用户在工具栏里改了 DLL 引用后发生；新的引用已经在 <see cref="ScriptEnvironment"/> 里，由宿主保存。</summary>
+    public event EventHandler? ReferencePathsChanged;
+
+    /// <summary>能不能撤销或重做变化时发生。</summary>
+    internal event EventHandler? UndoStateChanged;
 
     /// <summary>用户按 Ctrl+Space 请求手动补全时发生；未订阅时控件直接显示内置补全。</summary>
     public event EventHandler? CompletionRequested;
@@ -355,6 +366,34 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             if (_lineNumbers is not null) _lineNumbers.Margin = new Thickness(_scriptId is null ? 12 : 2, 0, 6, 0);
             ShowBreakpoints();
         }
+    }
+
+    /// <summary>是否显示顶部工具栏，默认显示。</summary>
+    public bool ShowToolbar
+    {
+        get => _toolbar.Visibility == Visibility.Visible;
+        set => _toolbar.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>工具栏最左边的宿主内容，例如编译、运行、停止；用 <see cref="ScriptToolbarButton"/> 时外观与自带的按钮一致。</summary>
+    public object? ToolbarStart
+    {
+        get => _toolbar.Start;
+        set => _toolbar.Start = value;
+    }
+
+    /// <summary>工具栏最右边的宿主内容，例如编译状态。</summary>
+    public object? ToolbarEnd
+    {
+        get => _toolbar.End;
+        set => _toolbar.End = value;
+    }
+
+    /// <summary>工具栏是否显示“DLL 引用”，默认不显示；打开后由宿主在 <see cref="ReferencePathsChanged"/> 里保存。</summary>
+    public bool CanEditReferences
+    {
+        get => _toolbar.ShowReferences;
+        set => _toolbar.ShowReferences = value;
     }
 
     /// <summary>是否显示底部状态条（错误数量和列表、光标位置），默认显示。</summary>
@@ -628,6 +667,38 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         return true;
     }
 
+    /// <summary>打开 using 管理；确定后只改动有变化的行（一次撤销），光标留在原来的代码处。</summary>
+    public void EditUsings()
+    {
+        var window = new ScriptUsingWindow(this, RoslynScriptService.GetUsings(ScriptText), ScriptEnvironment.Imports);
+        if (window.ShowDialog() == true) SetUsings(window.Entries);
+    }
+
+    internal void SetUsings(IReadOnlyList<string> entries)
+    {
+        var before = ScriptText;
+        var after = RoslynScriptService.SetUsings(before, entries);
+        if (string.Equals(before, after, StringComparison.Ordinal)) return;
+        var start = 0;
+        while (start < before.Length && start < after.Length && before[start] == after[start]) start++;
+        var end = 0;
+        while (end < before.Length - start && end < after.Length - start && before[before.Length - 1 - end] == after[after.Length - 1 - end]) end++;
+        ApplyChanges(new[] { new RoslynScriptTextChange(start, before.Length - start - end, after.Substring(start, after.Length - start - end)) });
+    }
+
+    private void EditReferences()
+    {
+        if (ScriptEditorDialogs.EditReferences(this, ScriptEnvironment.ReferencePaths) is not { } paths) return;
+        ScriptEnvironment = ScriptEnvironment.WithReferencePaths(paths);
+        ReferencePathsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnUndoStateChanged()
+    {
+        _toolbar.Refresh();
+        UndoStateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     /// <summary>选中的行都已注释时取消注释，否则加上注释（一次撤销）。</summary>
     public void ToggleLineComment()
     {
@@ -862,6 +933,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     internal bool IsDiagnosticListOpen => _statusBar.IsListOpen;
 
+    internal ScriptToolbar Toolbar => _toolbar;
+
     internal ScriptFindBar FindBar => _findBar;
 
     internal ScriptHighlightColorizer Colorizer => _colorizer;
@@ -880,6 +953,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _matches.Palette = _palette;
         _breakpoints.Palette = _palette;
         _breakpoints.InvalidateVisual();
+        _toolbar.ApplyPalette(_palette);
         _statusBar.ApplyPalette(_palette);
         _findBar.ApplyPalette(_palette);
         _editor.Background = _palette.BackgroundBrush;

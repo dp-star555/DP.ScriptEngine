@@ -31,7 +31,7 @@ public sealed class DemoScript : ICSharpProgram
     public string Source { get; set; }
 
     /// <summary>脚本用到的 DLL；相对路径以程序目录为准。</summary>
-    public IReadOnlyList<string> ReferencePaths { get; }
+    public IReadOnlyList<string> ReferencePaths { get; set; }
 
     public static IReadOnlyList<DemoCase> All { get; } = new[]
     {

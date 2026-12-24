@@ -16,8 +16,8 @@ internal sealed class DemoWindow : Window
     private readonly DemoMachine _machine = new();
     private readonly RoslynScriptEditorControl _editor = new() { Background = Brushes.White, Foreground = Brushes.Black };
     private readonly ListBox _cases = new() { Width = 150, ItemsSource = DemoCase.All, DisplayMemberPath = nameof(DemoCase.Title), Margin = new Thickness(0, 0, 8, 0) };
-    private readonly Button _run = new() { Content = "运行 (F5)", Padding = new Thickness(16, 4, 16, 4) };
-    private readonly Button _stop = new() { Content = "停止", Padding = new Thickness(16, 4, 16, 4), Margin = new Thickness(8, 0, 0, 0), IsEnabled = false };
+    private readonly ScriptToolbarButton _run = new("运行", Geometry.Parse("M4.5,2.5 L13,8 L4.5,13.5 Z"), "运行（F5）") { IconBrush = Brushes.SeaGreen };
+    private readonly ScriptToolbarButton _stop = new("停止", Geometry.Parse("M3.5,3.5 H12.5 V12.5 H3.5 Z")) { IsEnabled = false };
     private readonly TextBox _output = new() { IsReadOnly = true, Height = 110, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private CancellationTokenSource? _cancellation;
     private DemoCase _case = DemoCase.All[0];
@@ -37,8 +37,6 @@ internal sealed class DemoWindow : Window
             _stop.IsEnabled = false;
             Report("正在停止…\n");
         };
-        var comment = new Button { Content = "注释", Padding = new Thickness(16, 4, 16, 4), Margin = new Thickness(8, 0, 0, 0), Focusable = false, ToolTip = "注释或取消注释选中的行（Ctrl+/，或 Ctrl+K 再按 Ctrl+C / Ctrl+U）" };
-        comment.Click += (_, _) => _editor.ToggleLineComment();
         _cases.SelectionChanged += (_, _) => Open((DemoCase)_cases.SelectedItem);
         PreviewKeyDown += async (_, e) =>
         {
@@ -47,17 +45,22 @@ internal sealed class DemoWindow : Window
             await RunAsync();
         };
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        buttons.Children.Add(_run);
-        buttons.Children.Add(_stop);
-        buttons.Children.Add(comment);
+        // 编辑命令由编辑器自带，宿主只加运行和停止。
+        var commands = new StackPanel { Orientation = Orientation.Horizontal };
+        commands.Children.Add(_run);
+        commands.Children.Add(_stop);
+        _editor.ToolbarStart = commands;
+        _editor.CanEditReferences = true;
+        _editor.ReferencePathsChanged += (_, _) =>
+        {
+            _environment = _editor.ScriptEnvironment;
+            _case.ReferencePaths = _environment.ReferencePaths;
+        };
         var layout = new DockPanel { Margin = new Thickness(12) };
         DockPanel.SetDock(_cases, Dock.Left);
-        DockPanel.SetDock(buttons, Dock.Top);
         DockPanel.SetDock(_output, Dock.Bottom);
         _output.Margin = new Thickness(0, 8, 0, 0);
         layout.Children.Add(_cases);
-        layout.Children.Add(buttons);
         layout.Children.Add(_output);
         layout.Children.Add(_editor);
         Content = layout;
