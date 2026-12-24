@@ -33,6 +33,7 @@ internal sealed class RoslynScriptCompiler
         IReadOnlyList<RoslynScriptSourceFile> files,
         ScriptEnvironmentSnapshot environment,
         ScriptDebugTarget? debug,
+        bool optimize,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -41,6 +42,7 @@ internal sealed class RoslynScriptCompiler
             revision = ScriptEnvironmentSnapshot.ComputeHash(
                 revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId)
                 + string.Concat(debug.Breakpoints.Select(item => $"\nBreakpoint={item.Id}:{item.FileName}:{item.Line}")));
+        if (optimize) revision = ScriptEnvironmentSnapshot.ComputeHash(revision + "\nOptimize");
         if (_completedCache.Get(revision) is { } cached)
         {
             Interlocked.Increment(ref _cacheHits);
@@ -51,7 +53,7 @@ internal sealed class RoslynScriptCompiler
             () =>
             {
                 var watch = Stopwatch.StartNew();
-                var compiled = CompileCore(files, environment, revision, debug, cancellationToken);
+                var compiled = CompileCore(files, environment, revision, debug, optimize, cancellationToken);
                 Interlocked.Add(ref _ticks, watch.Elapsed.Ticks);
                 Interlocked.Increment(ref _count);
                 if (!compiled.Success) Interlocked.Increment(ref _failedCount);
@@ -83,6 +85,7 @@ internal sealed class RoslynScriptCompiler
         ScriptEnvironmentSnapshot environment,
         string revision,
         ScriptDebugTarget? debug,
+        bool optimize,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -119,6 +122,7 @@ internal sealed class RoslynScriptCompiler
         var (compilation, embeddedTexts, hidesWarnings) = debug is null
             ? CreateGuardedCompilation(analysis, cancellationToken)
             : CreateDebugCompilation(analysis, assemblyName, debug, cancellationToken);
+        if (optimize) compilation = compilation.WithOptions(compilation.Options.WithOptimizationLevel(OptimizationLevel.Release));
         using var pe = new MemoryStream();
         using var pdb = new MemoryStream();
         var emit = compilation.Emit(
@@ -343,7 +347,7 @@ internal static class RoslynCompilationFactory
         var options = new CSharpCompilationOptions(
             OutputKind.DynamicallyLinkedLibrary,
             // 优化后的代码报不准出错的语句。脚本以流程逻辑为主，用准确的行号换循环计算的速度；
-            // 计算量大的脚本可以自己写 [assembly: Debuggable(false, false)] 打开 JIT 优化。
+            // 全局可以用 RoslynScriptSettings.OptimizeCode 打开优化；单个脚本可以自己写 [assembly: Debuggable(false, false)]。
             optimizationLevel: OptimizationLevel.Debug,
             nullableContextOptions: NullableContextOptions.Enable,
             deterministic: true,

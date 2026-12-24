@@ -72,6 +72,35 @@ public sealed class ScriptBreakpointMarginTests
     });
 
     [Fact]
+    public void DisablingBreakpoints_KeepsThemAndUpdatesOpenEditors() => RunInSta(() =>
+    {
+        var editor = new RoslynScriptEditorControl { ScriptText = Source, ScriptId = _id };
+        var window = Show(editor);
+        editor.ToggleBreakpoint(9);
+        var enabled = Margin(editor).ToolTip;
+        try
+        {
+            // 设置可能在别的线程上改。
+            Task.Run(() => RoslynScriptSettings.BreakpointsEnabled = false).Wait();
+            Pump();
+            Assert.NotEqual(enabled, Margin(editor).ToolTip);
+            Assert.Equal(new[] { 9 }, Lines());
+            Assert.False(RoslynScriptDebugging.HasBreakpoints(_id));
+            Assert.True(editor.ToggleBreakpoint(7));
+            Assert.Equal(new[] { 7, 9 }, Lines());
+        }
+        finally
+        {
+            RoslynScriptSettings.BreakpointsEnabled = true;
+        }
+        Pump();
+        Assert.Equal(enabled, Margin(editor).ToolTip);
+        Assert.True(RoslynScriptDebugging.HasBreakpoints(_id));
+        window.Close();
+        editor.Dispose();
+    });
+
+    [Fact]
     public void LoadingAnotherText_DoesNotChangeTheStoredBreakpoints() => RunInSta(() =>
     {
         var editor = new RoslynScriptEditorControl { ScriptText = Source, ScriptId = _id };

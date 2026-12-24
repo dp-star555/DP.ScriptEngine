@@ -211,11 +211,15 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         {
             RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
             RoslynScriptDebugging.BreakpointsChanged += OnBreakpointsChanged;
+            RoslynScriptSettings.Changed -= OnSettingsChanged;
+            RoslynScriptSettings.Changed += OnSettingsChanged;
+            _breakpoints.ShowEnabled();
             ShowBreakpoints();
         };
         Unloaded += (_, _) =>
         {
             RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
+            RoslynScriptSettings.Changed -= OnSettingsChanged;
             ClearCompletionState();
             _callTip.Hide();
         };
@@ -905,6 +909,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         if (_disposed) return;
         _disposed = true;
         RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
+        RoslynScriptSettings.Changed -= OnSettingsChanged;
         _highlightTimer.Stop();
         _completionTimer.Stop();
         _diagnosticTimer.Stop();
@@ -1021,6 +1026,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             if (!_disposed && string.Equals(scriptId, _scriptId, StringComparison.Ordinal)) ShowBreakpoints();
         }));
     }
+
+    private void OnSettingsChanged(object? sender, EventArgs e) => Dispatcher.BeginInvoke(new Action(_breakpoints.ShowEnabled));
 
     private void OnDocumentChanged()
     {

@@ -38,6 +38,7 @@ internal static class Program
                 },
                 Output = output
             };
+            RoslynScriptSettings.OptimizeCode = request.OptimizeCode;
             using var service = new RoslynScriptService();
             var result = await service.ExecuteProjectAsync(
                 "isolated-worker",
@@ -142,6 +143,7 @@ internal static class Program
         var maximumOutputCharacters = 256 * 1024;
         var resolveDependencies = true;
         var validateArchitecture = true;
+        var optimizeCode = false;
         foreach (var line in File.ReadAllLines(Path.Combine(directory, "request.txt"), Encoding.UTF8))
         {
             var separator = line.IndexOf('|');
@@ -158,6 +160,7 @@ internal static class Program
                 case "S": deniedSymbols.Add(Decode(value)); break;
                 case "D": resolveDependencies = value == "1"; break;
                 case "A": validateArchitecture = value == "1"; break;
+                case "O": optimizeCode = value == "1"; break;
             }
         }
         var sourceDirectory = Path.Combine(directory, "sources");
@@ -186,7 +189,8 @@ internal static class Program
             deniedSymbols,
             maximumOutputCharacters,
             resolveDependencies,
-            validateArchitecture);
+            validateArchitecture,
+            optimizeCode);
     }
 
     private static void WriteResponse(
@@ -245,7 +249,8 @@ internal static class Program
         IReadOnlyList<string> DeniedSymbols,
         int MaximumOutputCharacters,
         bool ResolveReferenceDependencies,
-        bool ValidateReferenceArchitecture);
+        bool ValidateReferenceArchitecture,
+        bool OptimizeCode);
 
     private sealed class BoundedTextWriter : StringWriter
     {

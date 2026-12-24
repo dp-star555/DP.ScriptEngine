@@ -8,7 +8,7 @@ namespace ScriptEngine;
 /// 进程内各脚本的断点。有断点的脚本执行到那一行时停在调试器里：已附加的调试器直接停下，没有附加时由系统弹出调试器选择窗口。
 /// 停下后调试器打开的是脚本源码的只读副本，可以继续单步、看变量，或在那里再加断点。没有断点的脚本不受影响。
 /// </summary>
-/// <remarks>断点只保存在内存里，程序重启后清空。</remarks>
+/// <remarks>断点只保存在内存里，程序重启后清空。全部断点可以用 <see cref="RoslynScriptSettings.BreakpointsEnabled"/> 一起停用。</remarks>
 public static class RoslynScriptDebugging
 {
     private static readonly object Gate = new();
@@ -23,8 +23,9 @@ public static class RoslynScriptDebugging
     /// <summary>某个脚本的断点变化后发生，参数是脚本标识；在修改断点的线程或脚本线程上触发。</summary>
     public static event EventHandler<string>? BreakpointsChanged;
 
-    /// <summary>脚本是否有会停下的断点，停用的不算。停在断点时时间照常流逝，宿主应据此不给脚本计超时。</summary>
-    public static bool HasBreakpoints(string scriptId) => GetBreakpoints(scriptId).Any(breakpoint => !IsSuspended(breakpoint));
+    /// <summary>脚本是否有会停下的断点，停用的不算，断点功能关闭时没有。停在断点时时间照常流逝，宿主应据此不给脚本计超时。</summary>
+    public static bool HasBreakpoints(string scriptId) =>
+        RoslynScriptSettings.BreakpointsEnabled && GetBreakpoints(scriptId).Any(breakpoint => !IsSuspended(breakpoint));
 
     /// <summary>脚本的全部断点。</summary>
     public static IReadOnlyList<RoslynScriptBreakpoint> GetBreakpoints(string scriptId)
@@ -56,10 +57,10 @@ public static class RoslynScriptDebugging
     public static bool IsSuspended(RoslynScriptBreakpoint breakpoint) =>
         Active.TryGetValue((breakpoint ?? throw new ArgumentNullException(nameof(breakpoint))).Id, out var suspended) && suspended;
 
-    /// <summary>执行一份源码时的调试目标；没有断点或断点所在的行都不在源码里时返回 null。</summary>
+    /// <summary>执行一份源码时的调试目标；断点功能关闭、没有断点或断点所在的行都不在源码里时返回 null。</summary>
     internal static ScriptDebugTarget? GetTarget(string? scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
     {
-        if (scriptId is null) return null;
+        if (scriptId is null || !RoslynScriptSettings.BreakpointsEnabled) return null;
         var breakpoints = GetBreakpoints(scriptId);
         if (breakpoints.Count == 0) return null;
         var lines = new List<ScriptBreakpointLine>(breakpoints.Count);
@@ -72,7 +73,7 @@ public static class RoslynScriptDebugging
         return lines.Count == 0 ? null : new ScriptDebugTarget(GetSession(), scriptId, lines);
     }
 
-    internal static bool ShouldBreak(long id) => Active.TryGetValue(id, out var suspended) && !suspended;
+    internal static bool ShouldBreak(long id) => RoslynScriptSettings.BreakpointsEnabled && Active.TryGetValue(id, out var suspended) && !suspended;
 
     internal static void Suspend(long id)
     {

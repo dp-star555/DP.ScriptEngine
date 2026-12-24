@@ -39,7 +39,7 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
         IReadOnlyList<RoslynScriptSourceFile> files,
         ScriptDebugTarget? debug)
     {
-        // 脚本自己打开了 JIT 优化时，运行时给出的语句偏移不准；报错行号宁缺勿错。
+        // 打开了优化时，运行时给出的语句偏移不准；报错行号宁缺勿错。
         if (scriptAssembly.GetCustomAttribute<DebuggableAttribute>()?.IsJITOptimizerDisabled != true) return null;
         try
         {
