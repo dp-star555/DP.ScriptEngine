@@ -244,7 +244,7 @@ public static class RoslynScriptWorkerClient
                     $"独立 Worker 无法按路径传输单文件宿主中的嵌入程序集引用：{assembly.FullName}。请改用 ReferencePaths 部署外部 DLL。");
             lines.Add("R|" + Encode(Path.GetFullPath(location)));
         }
-        lines.AddRange(environment.ReferencePaths.Select(item => "R|" + Encode(Path.GetFullPath(item))));
+        lines.AddRange(environment.ReferencePaths.Select(item => "R|" + Encode(RoslynScriptReferenceInspector.GetFullPath(item))));
         lines.AddRange(environment.SecurityPolicy.DeniedNamespacePrefixes.Select(item => "N|" + Encode(item)));
         lines.AddRange(environment.SecurityPolicy.DeniedSymbolPrefixes.Select(item => "S|" + Encode(item)));
         if (RoslynScriptDebugging.Session is { } debug) lines.Add("B|" + Encode(debug.Root));

@@ -50,7 +50,7 @@ internal sealed class RoslynScriptLanguageService
         }
 
         var analysis = _analysisProvider.Get(source, environment, cancellationToken);
-        return RoslynDiagnosticMapper.Map(analysis.Compilation.GetDiagnostics(cancellationToken))
+        return analysis.GetDiagnostics(cancellationToken)
             .Concat(RoslynScriptSecurityPolicyEvaluator.Evaluate(
                 analysis,
                 environment.SecurityPolicy,
@@ -65,7 +65,7 @@ internal sealed class RoslynScriptLanguageService
         CancellationToken cancellationToken)
     {
         var analysis = _analysisProvider.GetProject(files, environment, cancellationToken);
-        return RoslynDiagnosticMapper.Map(analysis.Compilation.GetDiagnostics(cancellationToken))
+        return analysis.GetDiagnostics(cancellationToken)
             .Concat(RoslynScriptSecurityPolicyEvaluator.Evaluate(
                 analysis,
                 environment.SecurityPolicy,
@@ -96,6 +96,7 @@ internal sealed class RoslynScriptLanguageService
                 source,
                 position,
                 analysis.PrimaryDocument,
+                environment,
                 contextItems,
                 cancellationToken);
         }, cancellationToken);
@@ -114,7 +115,7 @@ internal sealed class RoslynScriptLanguageService
             var analysis = _analysisProvider.GetProject(files, environment, cancellationToken);
             var document = GetDocument(analysis, file.FileName);
             var position = Clamp(caretIndex, 0, file.Source.Length);
-            return GetCompletions(file.Source, position, document, contextItems, cancellationToken);
+            return GetCompletions(file.Source, position, document, environment, contextItems, cancellationToken);
         }, cancellationToken);
 
     /// <summary>异步获取光标所在调用表达式的方法签名和当前参数。</summary>
@@ -187,6 +188,42 @@ internal sealed class RoslynScriptLanguageService
                 token.Span.Length);
         }, cancellationToken);
 
+    /// <summary>光标所在标识符在当前文件里的全部出现位置；只有一处或不是标识符时为空。</summary>
+    public Task<IReadOnlyList<RoslynScriptTextSpan>> GetOccurrencesAsync(
+        string source,
+        int position,
+        ScriptEnvironmentSnapshot environment,
+        CancellationToken cancellationToken) => Task.Run<IReadOnlyList<RoslynScriptTextSpan>>(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var analysis = _analysisProvider.Get(source, environment, cancellationToken);
+            var root = analysis.Root;
+            var caret = Clamp(position, 0, source.Length);
+            var token = root.FindToken(caret);
+            // 光标紧贴在词尾时也算在这个词上。
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || !token.Span.Contains(caret)) token = root.FindToken(Math.Max(0, caret - 1));
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || caret < token.SpanStart || caret > token.Span.End
+                || Resolve(token) is not { } symbol)
+                return Array.Empty<RoslynScriptTextSpan>();
+            var spans = root.DescendantTokens()
+                .Where(item => item.IsKind(SyntaxKind.IdentifierToken) && item.ValueText == token.ValueText
+                               && SymbolEqualityComparer.Default.Equals(Resolve(item), symbol))
+                .Select(item => new RoslynScriptTextSpan(item.SpanStart, item.Span.Length))
+                .ToArray();
+            return spans.Length > 1 ? spans : Array.Empty<RoslynScriptTextSpan>();
+
+            ISymbol? Resolve(SyntaxToken identifier)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var found = analysis.SemanticModel.GetSymbolInfo(identifier.Parent!, cancellationToken).Symbol
+                            ?? analysis.SemanticModel.GetDeclaredSymbol(identifier.Parent!, cancellationToken);
+                // 构造函数和它的类型算同一个名字。
+                return found is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor
+                    ? constructor.ContainingType.OriginalDefinition
+                    : found?.OriginalDefinition;
+            }
+        }, cancellationToken);
+
     /// <summary>异步定位光标符号的源码定义；元数据符号返回只读描述位置。</summary>
     public Task<RoslynScriptDefinitionLocation?> GetDefinitionAsync(
         string source,
@@ -225,7 +262,7 @@ internal sealed class RoslynScriptLanguageService
 
     /// <summary>
     /// 仅根据语法树计算可立即显示的高亮，不创建 Compilation，也不读取平台程序集元数据。
-    /// 编辑器先同步应用这批结果，再由后台语义分析补充类型、方法和属性颜色。
+    /// 编辑器先应用这批结果，再由后台语义分析补充类型、方法和属性颜色。
     /// </summary>
     public IReadOnlyList<RoslynScriptHighlightSpan> GetSyntacticHighlightSpans(
         string source,
@@ -239,18 +276,17 @@ internal sealed class RoslynScriptLanguageService
                 _latestSyntacticTree);
             _latestSyntacticTree = tree;
         }
-        var root = tree.GetRoot(cancellationToken);
         var spans = new List<RoslynScriptHighlightSpan>();
-        foreach (var token in root.DescendantTokens(descendIntoTrivia: true))
+        foreach (var token in tree.GetRoot(cancellationToken).DescendantTokens())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            AddTriviaHighlights(token.LeadingTrivia, spans);
             var kind = ClassifySyntacticToken(token);
             if (kind != RoslynScriptHighlightKind.Plain && token.Span.Length > 0)
                 spans.Add(new RoslynScriptHighlightSpan(token.SpanStart, token.Span.Length, kind));
+            AddTriviaHighlights(token.TrailingTrivia, spans);
         }
-        foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
-            AddCommentHighlights(trivia, spans);
-        return spans.OrderBy(item => item.Start).ToArray();
+        return spans;
     }
 
     /// <summary>异步计算源码的完整语义高亮区间。</summary>
@@ -261,17 +297,15 @@ internal sealed class RoslynScriptLanguageService
         {
             cancellationToken.ThrowIfCancellationRequested();
             var analysis = _analysisProvider.Get(source, environment, cancellationToken);
-            var root = analysis.Root;
-            var model = analysis.SemanticModel;
             var spans = new List<RoslynScriptHighlightSpan>();
-            foreach (var token in root.DescendantTokens(descendIntoTrivia: true))
+            foreach (var token in analysis.Root.DescendantTokens())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var kind = ClassifyToken(token, model, cancellationToken);
+                AddTriviaHighlights(token.LeadingTrivia, spans);
+                var kind = ClassifyToken(token, analysis.SemanticModel, cancellationToken);
                 if (kind != RoslynScriptHighlightKind.Plain && token.Span.Length > 0)
                     spans.Add(new RoslynScriptHighlightSpan(token.SpanStart, token.Span.Length, kind));
-                foreach (var trivia in token.LeadingTrivia.Concat(token.TrailingTrivia))
-                    AddCommentHighlights(trivia, spans);
+                AddTriviaHighlights(token.TrailingTrivia, spans);
             }
             return spans;
         }, cancellationToken);
@@ -280,11 +314,14 @@ internal sealed class RoslynScriptLanguageService
         string source,
         int position,
         RoslynScriptAnalysisDocument document,
+        ScriptEnvironmentSnapshot environment,
         IReadOnlyList<RoslynScriptContextItem> contextItems,
         CancellationToken cancellationToken)
     {
+        const int limit = 250;
         var prefixStart = RoslynScriptService.GetCompletionStart(source, position);
         var prefix = source.Substring(prefixStart, position - prefixStart);
+        if (!AcceptsCompletion(document.Root, prefixStart, position)) return Array.Empty<RoslynScriptCompletionItem>();
         var token = document.Root.FindToken(Math.Max(0, prefixStart - 1), findInsideTrivia: true);
         var model = document.SemanticModel;
         var usingDirective = token.Parent?.FirstAncestorOrSelf<UsingDirectiveSyntax>();
@@ -306,40 +343,118 @@ internal sealed class RoslynScriptLanguageService
         if (usingDirective is { Alias: null } && !usingDirective.StaticKeyword.IsKind(SyntaxKind.StaticKeyword))
             symbols = symbols.Where(item => item is INamespaceSymbol).ToImmutableArray();
 
-        IEnumerable<RoslynScriptCompletionItem> keywordItems = KeywordCompletions;
-        if (qualifier is not null)
-            keywordItems = Array.Empty<RoslynScriptCompletionItem>();
-        else if (usingDirective is not null)
-            keywordItems = KeywordCompletions.Where(item => item.InsertionText == "static");
-        keywordItems = keywordItems.Where(item => RoslynScriptCompletionMatcher.GetScore(item.InsertionText, prefix) < int.MaxValue);
-        if (usingDirective is not null) contextItems = Array.Empty<RoslynScriptContextItem>();
-        return symbols
+        // 说明文字要读 XML 注释，排好序后只为留下的候选生成。
+        var candidates = symbols
             .Where(item => item.CanBeReferencedByName
                            && RoslynScriptCompletionMatcher.GetScore(item.Name, prefix) < int.MaxValue)
-            .Select(ToCompletionItem)
-            .Concat(contextItems
-                .Where(item => RoslynScriptCompletionMatcher.GetScore(item.InsertionText, prefix) < int.MaxValue)
-                .Select(item => new RoslynScriptCompletionItem(
+            .GroupBy(item => item.Name, StringComparer.Ordinal)
+            .Select(group => (Item: new RoslynScriptCompletionItem(group.Key, group.Key, MatchPriority: GetPriority(group.First())),
+                Symbol: (ISymbol?)group.First(), Count: group.Count()))
+            .ToList();
+        if (qualifier is null)
+        {
+            var keywords = KeywordCompletions.AsEnumerable();
+            if (usingDirective is not null) keywords = keywords.Where(item => item.InsertionText == "static");
+            else
+            {
+                Add(contextItems.Select(item => new RoslynScriptCompletionItem(
                     item.InsertionText,
                     item.InsertionText,
                     item.Description,
-                    RoslynScriptCompletionKind.HostContext)))
-            .Concat(keywordItems)
-            .GroupBy(item => item.InsertionText, StringComparer.OrdinalIgnoreCase)
-            .Select(group =>
+                    RoslynScriptCompletionKind.HostContext,
+                    MatchPriority: 6)));
+                if (prefix.Length >= 2) Add(GetUnimportedTypes(source, prefixStart, prefix, document, environment));
+            }
+            Add(keywords);
+        }
+
+        return candidates
+            .OrderBy(entry => RoslynScriptCompletionMatcher.GetRank(entry.Item, prefix))
+            .ThenBy(entry => entry.Item.DisplayText, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .Select(entry =>
             {
-                var first = group.First();
-                var count = group.Count();
-                return count <= 1
-                    ? first
-                    : first with { Description = first.Description + Environment.NewLine + $"另有 {count - 1} 个重载" };
+                if (entry.Symbol is null) return entry.Item;
+                cancellationToken.ThrowIfCancellationRequested();
+                return ToCompletionItem(entry.Symbol, entry.Count - 1, entry.Item.MatchPriority);
             })
-            .OrderBy(item => RoslynScriptCompletionMatcher.GetScore(item.FilterText ?? item.DisplayText, prefix))
-            .ThenByDescending(item => item.MatchPriority)
-            .ThenBy(item => item.SortText ?? item.DisplayText, StringComparer.OrdinalIgnoreCase)
-            .Take(250)
             .ToArray();
+
+        void Add(IEnumerable<RoslynScriptCompletionItem> items) => candidates.AddRange(items
+            .Where(item => RoslynScriptCompletionMatcher.GetScore(item.InsertionText, prefix) < int.MaxValue)
+            .Select(item => (item, (ISymbol?)null, 1)));
     }
+
+    /// <summary>注释、字符串里和正在给变量、参数、方法取名时不弹补全。</summary>
+    private static bool AcceptsCompletion(SyntaxNode root, int prefixStart, int position)
+    {
+        if (position > 0 && IsComment(root.FindTrivia(position - 1)) && root.FindTrivia(position - 1) is var comment
+            && (position < comment.Span.End || !comment.IsKind(SyntaxKind.MultiLineCommentTrivia)))
+            return false;
+        var token = root.FindToken(Math.Max(0, position - 1));
+        if (token.SpanStart < position && ClassifySyntacticToken(token) == RoslynScriptHighlightKind.String
+            && !token.IsKind(SyntaxKind.InterpolatedStringEndToken) && !token.IsKind(SyntaxKind.InterpolatedRawStringEndToken)
+            && (position < token.Span.End || token.IsKind(SyntaxKind.InterpolatedStringTextToken) || token.ContainsDiagnostics))
+            return false;
+        if (!token.IsKind(SyntaxKind.IdentifierToken) || token.SpanStart != prefixStart) return true;
+        var declared = token.Parent switch
+        {
+            VariableDeclaratorSyntax node => node.Identifier,
+            SingleVariableDesignationSyntax node => node.Identifier,
+            ForEachStatementSyntax node => node.Identifier,
+            // 参数只写了一个词时可能是类型。
+            ParameterSyntax { Type: not null } node => node.Identifier,
+            MethodDeclarationSyntax node => node.Identifier,
+            LocalFunctionStatementSyntax node => node.Identifier,
+            PropertyDeclarationSyntax node => node.Identifier,
+            BaseTypeDeclarationSyntax node => node.Identifier,
+            _ => default
+        };
+        return declared != token;
+    }
+
+    /// <summary>还没有 using 的类型；选中后同时补上 using。</summary>
+    private static IEnumerable<RoslynScriptCompletionItem> GetUnimportedTypes(
+        string source,
+        int prefixStart,
+        string prefix,
+        RoslynScriptAnalysisDocument document,
+        ScriptEnvironmentSnapshot environment)
+    {
+        var imported = new HashSet<string>(environment.Imports, StringComparer.Ordinal);
+        foreach (var directive in document.Root.Usings)
+            if (directive is { Alias: null, Name: not null } && !directive.StaticKeyword.IsKind(SyntaxKind.StaticKeyword))
+                imported.Add(directive.Name!.ToString());
+        return ReferencedTypeIndex.FindByPrefix(environment, prefix)
+            .Where(type => !imported.Contains(type.Namespace)
+                           && !type.Name.EndsWith("Attribute", StringComparison.Ordinal))
+            .Distinct()
+            .OrderBy(type => type.Name.Length)
+            .ThenBy(type => type.Namespace.Length)
+            .Take(60)
+            .Select(type =>
+            {
+                var usingEdit = RoslynScriptEditingService.CreateUsingEdit(document.Root, source, type.Namespace);
+                return new RoslynScriptCompletionItem(
+                    type.Name,
+                    type.Name,
+                    $"{type.Namespace}.{type.Name}{Environment.NewLine}选中后自动添加 using {type.Namespace}",
+                    type.IsInterface ? RoslynScriptCompletionKind.Interface : RoslynScriptCompletionKind.Type,
+                    InlineDescription: type.Namespace,
+                    ReplacementStart: prefixStart,
+                    ReplacementLength: prefix.Length,
+                    NewCaretPosition: prefixStart + usingEdit.NewText.Length + type.Name.Length,
+                    TextChanges: new[] { usingEdit, new RoslynScriptTextChange(prefixStart, prefix.Length, type.Name) },
+                    MatchPriority: -40);
+            });
+    }
+
+    private static int GetPriority(ISymbol symbol) => symbol switch
+    {
+        ILocalSymbol or IParameterSymbol or IRangeVariableSymbol => 8,
+        IFieldSymbol or IPropertySymbol or IMethodSymbol or IEventSymbol when !symbol.DeclaringSyntaxReferences.IsEmpty => 4,
+        _ => 0
+    };
 
     /// <summary>点号后可用的符号：命名空间给出子命名空间和类型，类型名给出嵌套类型，表达式给出成员。</summary>
     private static ImmutableArray<ISymbol> LookupMembers(
@@ -350,12 +465,23 @@ internal sealed class RoslynScriptLanguageService
         CancellationToken cancellationToken)
     {
         var symbol = model.GetSymbolInfo(qualifier, cancellationToken).Symbol;
+        // 在两行代码之间写“变量.”时，会和下一行的开头连成一个类型名（values.var offset），这里按表达式重新识别。
+        if (typesOnly && symbol is not INamespaceSymbol && qualifier.Ancestors().SkipWhile(node => node is NameSyntax).FirstOrDefault()
+                is VariableDeclarationSyntax { Parent: LocalDeclarationStatementSyntax })
+        {
+            var expression = SyntaxFactory.ParseExpression(qualifier.ToString());
+            var type = symbol as ITypeSymbol
+                       ?? model.GetSpeculativeTypeInfo(qualifier.SpanStart, expression, SpeculativeBindingOption.BindAsExpression).Type;
+            return type is null or IErrorTypeSymbol
+                ? ImmutableArray<ISymbol>.Empty
+                : model.LookupSymbols(position, type, includeReducedExtensionMethods: symbol is null);
+        }
         if (symbol is INamespaceSymbol || typesOnly)
             return symbol is INamespaceOrTypeSymbol container
                 ? model.LookupNamespacesAndTypes(position, container)
                 : ImmutableArray<ISymbol>.Empty;
-        return model.GetTypeInfo(qualifier, cancellationToken).Type is { } type
-            ? model.LookupSymbols(position, type, includeReducedExtensionMethods: true)
+        return model.GetTypeInfo(qualifier, cancellationToken).Type is { } valueType
+            ? model.LookupSymbols(position, valueType, includeReducedExtensionMethods: true)
             : ImmutableArray<ISymbol>.Empty;
     }
 
@@ -451,18 +577,22 @@ internal sealed class RoslynScriptLanguageService
         }
     }
 
-    private static RoslynScriptCompletionItem ToCompletionItem(ISymbol symbol)
+    private static RoslynScriptCompletionItem ToCompletionItem(ISymbol symbol, int overloads, int priority)
     {
         var isMethod = symbol is IMethodSymbol method && method.MethodKind != MethodKind.PropertyGet;
         var suffix = isMethod ? "()" : string.Empty;
-        var signature = symbol.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
-        var documentation = GetDocumentation(symbol);
+        var description = symbol.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
+        if (GetDocumentation(symbol) is { Length: > 0 } documentation) description += Environment.NewLine + documentation;
+        if (overloads > 0) description += Environment.NewLine + $"另有 {overloads} 个重载";
         return new RoslynScriptCompletionItem(
             symbol.Name + suffix,
             symbol.Name + suffix,
-            string.IsNullOrWhiteSpace(documentation) ? signature : signature + Environment.NewLine + documentation,
+            description,
             ClassifyCompletion(symbol),
-            isMethod ? -1 : 0);
+            isMethod ? -1 : 0,
+            // 按名称匹配，不受方法后面括号的影响。
+            FilterText: symbol.Name,
+            MatchPriority: priority);
     }
 
     private static RoslynScriptCompletionKind ClassifyCompletion(ISymbol symbol) => symbol switch
@@ -505,37 +635,62 @@ internal sealed class RoslynScriptLanguageService
     private static RoslynScriptHighlightKind ClassifySyntacticToken(SyntaxToken token)
     {
         if (SyntaxFacts.IsKeywordKind(token.Kind())) return RoslynScriptHighlightKind.Keyword;
-        if (token.IsKind(SyntaxKind.StringLiteralToken)
-            || token.IsKind(SyntaxKind.Utf8StringLiteralToken)
-            || token.IsKind(SyntaxKind.CharacterLiteralToken)
-            || token.IsKind(SyntaxKind.InterpolatedStringTextToken))
-            return RoslynScriptHighlightKind.String;
-        if (token.IsKind(SyntaxKind.NumericLiteralToken)) return RoslynScriptHighlightKind.Number;
-        return RoslynScriptHighlightKind.Plain;
+        switch (token.Kind())
+        {
+            case SyntaxKind.IdentifierToken when token.Parent is IdentifierNameSyntax { IsVar: true }:
+                return RoslynScriptHighlightKind.Keyword;
+            case SyntaxKind.StringLiteralToken:
+            case SyntaxKind.SingleLineRawStringLiteralToken:
+            case SyntaxKind.MultiLineRawStringLiteralToken:
+            case SyntaxKind.Utf8StringLiteralToken:
+            case SyntaxKind.Utf8SingleLineRawStringLiteralToken:
+            case SyntaxKind.Utf8MultiLineRawStringLiteralToken:
+            case SyntaxKind.CharacterLiteralToken:
+            case SyntaxKind.InterpolatedStringStartToken:
+            case SyntaxKind.InterpolatedVerbatimStringStartToken:
+            case SyntaxKind.InterpolatedSingleLineRawStringStartToken:
+            case SyntaxKind.InterpolatedMultiLineRawStringStartToken:
+            case SyntaxKind.InterpolatedStringTextToken:
+            case SyntaxKind.InterpolatedStringEndToken:
+            case SyntaxKind.InterpolatedRawStringEndToken:
+                return RoslynScriptHighlightKind.String;
+            case SyntaxKind.NumericLiteralToken:
+                return RoslynScriptHighlightKind.Number;
+            default:
+                return RoslynScriptHighlightKind.Plain;
+        }
     }
 
-    private static void AddCommentHighlights(
-        SyntaxTrivia trivia,
-        ICollection<RoslynScriptHighlightSpan> spans)
+    private static void AddTriviaHighlights(SyntaxTriviaList list, List<RoslynScriptHighlightSpan> spans)
     {
-        if (!IsComment(trivia)) return;
-        spans.Add(new RoslynScriptHighlightSpan(
-            trivia.SpanStart,
-            trivia.Span.Length,
-            RoslynScriptHighlightKind.Comment));
-        if (!trivia.IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia)
-            && !trivia.IsKind(SyntaxKind.MultiLineDocumentationCommentTrivia))
-            return;
-
-        var structure = trivia.GetStructure();
-        if (structure is null) return;
-        foreach (var node in structure.DescendantNodes())
+        foreach (var trivia in list)
         {
-            if (node is XmlElementStartTagSyntax or XmlElementEndTagSyntax or XmlEmptyElementSyntax)
-                spans.Add(new RoslynScriptHighlightSpan(
-                    node.SpanStart,
-                    node.Span.Length,
-                    RoslynScriptHighlightKind.XmlDocTag));
+            if (trivia.IsDirective)
+            {
+                foreach (var token in trivia.GetStructure()!.DescendantTokens())
+                    if (SyntaxFacts.IsKeywordKind(token.Kind()) && token.Span.Length > 0)
+                        spans.Add(new RoslynScriptHighlightSpan(token.SpanStart, token.Span.Length, RoslynScriptHighlightKind.Keyword));
+                continue;
+            }
+            if (!IsComment(trivia)) continue;
+            // 文档注释里的标签单独着色，把注释切成几段，保证区间不重叠。
+            var start = trivia.FullSpan.Start;
+            if (trivia.HasStructure)
+            {
+                foreach (var tag in trivia.GetStructure()!.DescendantNodes()
+                             .Where(node => node is XmlElementStartTagSyntax or XmlElementEndTagSyntax or XmlEmptyElementSyntax))
+                {
+                    AddComment(start, tag.SpanStart);
+                    spans.Add(new RoslynScriptHighlightSpan(tag.SpanStart, tag.Span.Length, RoslynScriptHighlightKind.XmlDocTag));
+                    start = tag.Span.End;
+                }
+            }
+            AddComment(start, trivia.FullSpan.End);
+        }
+
+        void AddComment(int start, int end)
+        {
+            if (end > start) spans.Add(new RoslynScriptHighlightSpan(start, end - start, RoslynScriptHighlightKind.Comment));
         }
     }
 

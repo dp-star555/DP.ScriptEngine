@@ -140,8 +140,8 @@ public sealed class RoslynScriptReferenceManagerWindow : Window
         Height = Math.Min(Height, Math.Max(MinHeight, workingArea.Height - 24));
     }
 
-    /// <summary>用户确认后返回的 DLL 绝对路径。</summary>
-    public IReadOnlyList<string> ReferencePaths => _references.Select(item => item.Path).ToArray();
+    /// <summary>用户确认后返回的 DLL 路径；程序目录下的 DLL 返回相对路径，整个程序换目录或换机器后仍然有效。</summary>
+    public IReadOnlyList<string> ReferencePaths => _references.Select(item => RoslynScriptReferenceInspector.GetPortablePath(item.Path)).ToArray();
 
     private static System.Windows.Controls.Button Button(string text) => new() { Content = text, MinWidth = 88, Margin = new Thickness(3) };
 

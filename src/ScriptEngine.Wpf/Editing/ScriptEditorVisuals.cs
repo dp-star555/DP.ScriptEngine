@@ -50,13 +50,15 @@ internal sealed class ScriptEditorPalette
         Selection = Frozen(Color.FromArgb(IsDark ? (byte)150 : (byte)90, 0, 122, 204));
         BraceBackground = Frozen(Blend(background, foreground, 0.14));
         BraceBorder = Frozen(Blend(background, foreground, 0.4));
+        Occurrence = Frozen(Blend(background, foreground, IsDark ? 0.16 : 0.1));
+        Match = Frozen(IsDark ? Color.FromArgb(120, 200, 150, 40) : Color.FromArgb(130, 255, 205, 70));
         Error = Frozen(IsDark ? Color.FromRgb(245, 80, 80) : Color.FromRgb(218, 38, 38));
         Warning = Frozen(IsDark ? Color.FromRgb(245, 180, 60) : Color.FromRgb(196, 130, 0));
         PopupBackground = Frozen(Blend(background, foreground, IsDark ? 0.06 : 0.0));
         PopupAltBackground = Frozen(Blend(background, foreground, IsDark ? 0.1 : 0.04));
         PopupBorder = Frozen(Blend(background, foreground, 0.25));
         Accent = Frozen(IsDark ? Color.FromRgb(86, 156, 214) : Color.FromRgb(0, 102, 204));
-        FoldMarker = Frozen(Blend(background, foreground, 0.65));
+        FoldMarker = Frozen(Blend(background, foreground, 0.35));
     }
 
     public Color Background { get; }
@@ -70,6 +72,12 @@ internal sealed class ScriptEditorPalette
     public Brush Selection { get; }
     public Brush BraceBackground { get; }
     public Brush BraceBorder { get; }
+    /// <summary>光标所在变量的其他位置。</summary>
+    public Brush Occurrence { get; }
+
+    /// <summary>查找到的匹配。</summary>
+    public Brush Match { get; }
+
     public Brush Error { get; }
     public Brush Warning { get; }
     public Brush PopupBackground { get; }
@@ -122,21 +130,75 @@ internal sealed class ScriptHighlightColorizer : DocumentColorizingTransformer
 
     public ScriptEditorPalette Palette { get; set; } = ScriptEditorPalette.From(null, null);
 
+    internal IReadOnlyList<RoslynScriptHighlightSpan> Syntax => _syntax;
+
     public void Attach(TextDocument document) => _semantic = new TextSegmentCollection<HighlightSegment>(document);
 
-    /// <summary>只替换语法区间（关键字、字符串、注释等），保留现有语义段。</summary>
-    public void SetSyntax(IEnumerable<RoslynScriptHighlightSpan> spans, int documentLength) =>
-        _syntax = Normalize(spans.Where(span => !IsSemantic(span.Kind)), documentLength);
+    /// <summary>文字改动后先把已有颜色移到新位置，后台算出准确结果之前界面不会变成纯色。</summary>
+    public void Shift(int offset, int removed, int inserted, bool insertsLineBreak)
+    {
+        var shift = inserted - removed;
+        var end = offset + removed;
+        var result = new List<RoslynScriptHighlightSpan>(_syntax.Length);
+        foreach (var span in _syntax)
+        {
+            var spanEnd = span.Start + span.Length;
+            // 接着注释末尾往下写，仍然是注释。
+            var extends = spanEnd == offset && removed == 0 && !insertsLineBreak && span.Kind == RoslynScriptHighlightKind.Comment;
+            if (spanEnd <= offset && !extends) result.Add(span);
+            else if (span.Start >= end && !extends) result.Add(shift == 0 ? span : span with { Start = span.Start + shift });
+            else
+            {
+                var start = Math.Min(span.Start, offset);
+                var length = Math.Max(spanEnd, end) + shift - start;
+                if (length > 0 && (result.Count == 0 || result[result.Count - 1].Start + result[result.Count - 1].Length <= start))
+                    result.Add(span with { Start = start, Length = length });
+            }
+        }
+        _syntax = result.ToArray();
+    }
 
-    /// <summary>用完整结果替换全部区间。</summary>
-    public void SetAll(IEnumerable<RoslynScriptHighlightSpan> spans, int documentLength)
+    /// <summary>只替换语法区间（关键字、字符串、注释等），保留现有语义段；返回颜色有变化、需要重画的范围。</summary>
+    public (int Start, int End)? SetSyntax(IEnumerable<RoslynScriptHighlightSpan> spans, int documentLength)
+    {
+        var previous = _syntax;
+        _syntax = Normalize(spans.Where(span => !IsSemantic(span.Kind)), documentLength);
+        return Difference(previous, _syntax);
+    }
+
+    /// <summary>用完整结果替换全部区间；返回颜色有变化、需要重画的范围。</summary>
+    public (int Start, int End)? SetAll(IEnumerable<RoslynScriptHighlightSpan> spans, int documentLength)
     {
         var all = spans.ToArray();
-        _syntax = Normalize(all.Where(span => !IsSemantic(span.Kind)), documentLength);
-        if (_semantic is null) return;
+        var syntax = SetSyntax(all, documentLength);
+        if (_semantic is null) return syntax;
+        var previous = _semantic.Where(item => item.Length > 0)
+            .Select(item => new RoslynScriptHighlightSpan(item.StartOffset, item.Length, item.Kind)).ToArray();
+        var next = Normalize(all.Where(span => IsSemantic(span.Kind)), documentLength);
+        if (Difference(previous, next) is not { } semantic) return syntax;
         _semantic.Clear();
-        foreach (var span in Normalize(all.Where(span => IsSemantic(span.Kind)), documentLength))
+        foreach (var span in next)
             _semantic.Add(new HighlightSegment { StartOffset = span.Start, Length = span.Length, Kind = span.Kind });
+        return syntax is { } other ? (Math.Min(other.Start, semantic.Start), Math.Max(other.End, semantic.End)) : semantic;
+    }
+
+    private static (int Start, int End)? Difference(RoslynScriptHighlightSpan[] previous, RoslynScriptHighlightSpan[] next)
+    {
+        var first = 0;
+        while (first < previous.Length && first < next.Length && previous[first] == next[first]) first++;
+        if (first == previous.Length && first == next.Length) return null;
+        var last = 0;
+        while (last < previous.Length - first && last < next.Length - first
+               && previous[previous.Length - 1 - last] == next[next.Length - 1 - last]) last++;
+        var start = int.MaxValue;
+        var end = 0;
+        foreach (var spans in new[] { previous, next })
+        {
+            if (spans.Length - last <= first) continue;
+            start = Math.Min(start, spans[first].Start);
+            end = Math.Max(end, spans[spans.Length - 1 - last].Start + spans[spans.Length - 1 - last].Length);
+        }
+        return (start, end);
     }
 
     /// <summary>该位置是否位于字符串或注释中（括号匹配、引号配对用）。</summary>
@@ -215,9 +277,14 @@ internal sealed class ScriptHighlightColorizer : DocumentColorizingTransformer
 /// <summary>错误 / 警告波浪线；段随编辑移动，重新诊断时整体替换。</summary>
 internal sealed class ScriptDiagnosticRenderer : IBackgroundRenderer
 {
+    private readonly TextDocument _document;
     private readonly TextSegmentCollection<DiagnosticSegment> _segments;
 
-    public ScriptDiagnosticRenderer(TextDocument document) => _segments = new TextSegmentCollection<DiagnosticSegment>(document);
+    public ScriptDiagnosticRenderer(TextDocument document)
+    {
+        _document = document;
+        _segments = new TextSegmentCollection<DiagnosticSegment>(document);
+    }
 
     public ScriptEditorPalette Palette { get; set; } = ScriptEditorPalette.From(null, null);
 
@@ -233,14 +300,41 @@ internal sealed class ScriptDiagnosticRenderer : IBackgroundRenderer
                 ? Math.Max(0, Math.Min(documentLength - 1, diagnostic.Start - 1))
                 : Math.Max(0, Math.Min(documentLength - 1, diagnostic.Start));
             var length = Math.Max(1, diagnostic.Length == 0 ? 1 : Math.Min(diagnostic.Length, documentLength - start));
-            _segments.Add(new DiagnosticSegment(diagnostic) { StartOffset = start, Length = length });
+            _segments.Add(new DiagnosticSegment(diagnostic, diagnostic.Length == 0 ? diagnostic.Start - start : 0) { StartOffset = start, Length = length });
         }
     }
 
-    public void Clear() => _segments.Clear();
-
     public RoslynScriptDiagnostic? At(int offset) =>
-        _segments.FindSegmentsContaining(offset).OrderByDescending(segment => segment.Diagnostic.Severity).FirstOrDefault()?.Diagnostic;
+        _segments.FindSegmentsContaining(offset).Where(segment => segment.Length > 0)
+            .OrderByDescending(segment => segment.Diagnostic.Severity).FirstOrDefault() is { } found ? Relocate(found) : null;
+
+    /// <summary>全部诊断在当前文档里的位置，按先后排列；对应文字已删掉的不算。</summary>
+    public IReadOnlyList<RoslynScriptDiagnostic> Current() =>
+        _segments.Where(segment => segment.Length > 0).Select(Relocate).ToArray();
+
+    /// <summary>这处改动（改动前的位置）是否落在上次运行出错的那一行。</summary>
+    public bool TouchesRuntimeError(int offset, int length)
+    {
+        foreach (var segment in _segments)
+        {
+            if (segment.Diagnostic.Origin != RoslynScriptDiagnosticOrigin.Runtime) continue;
+            var line = _document.GetLineByOffset(segment.StartOffset);
+            if (offset <= line.EndOffset && offset + length >= line.Offset) return true;
+        }
+        return false;
+    }
+
+    private RoslynScriptDiagnostic Relocate(DiagnosticSegment segment)
+    {
+        var location = _document.GetLocation(segment.StartOffset);
+        return segment.Diagnostic with
+        {
+            Start = segment.StartOffset + segment.Offset,
+            Length = segment.Diagnostic.Length == 0 ? 0 : segment.Length,
+            Line = location.Line,
+            Column = location.Column
+        };
+    }
 
     public void Draw(TextView textView, DrawingContext drawingContext)
     {
@@ -249,6 +343,7 @@ internal sealed class ScriptDiagnosticRenderer : IBackgroundRenderer
         var last = textView.VisualLines[textView.VisualLines.Count - 1].LastDocumentLine.EndOffset;
         foreach (var segment in _segments.FindOverlappingSegments(first, last - first))
         {
+            if (segment.Length == 0) continue;
             var pen = new Pen(Palette.Severity(segment.Diagnostic.Severity), 1.1);
             pen.Freeze();
             foreach (var rect in BackgroundGeometryBuilder.GetRectsForSegment(textView, segment))
@@ -272,8 +367,57 @@ internal sealed class ScriptDiagnosticRenderer : IBackgroundRenderer
 
     private sealed class DiagnosticSegment : TextSegment
     {
-        public DiagnosticSegment(RoslynScriptDiagnostic diagnostic) => Diagnostic = diagnostic;
+        public DiagnosticSegment(RoslynScriptDiagnostic diagnostic, int offset)
+        {
+            Diagnostic = diagnostic;
+            Offset = offset;
+        }
+
         public RoslynScriptDiagnostic Diagnostic { get; }
+
+        /// <summary>零长度诊断（例如缺分号）画在前一个字符下面，这里记住和原位置的差。</summary>
+        public int Offset { get; }
+    }
+}
+
+/// <summary>给一组文字加底色：光标所在变量的全部出现位置，或查找的全部匹配。</summary>
+internal sealed class ScriptMarkRenderer : IBackgroundRenderer
+{
+    private readonly TextSegmentCollection<TextSegment> _segments;
+    private readonly Func<ScriptEditorPalette, Brush> _fill;
+
+    public ScriptMarkRenderer(TextDocument document, Func<ScriptEditorPalette, Brush> fill)
+    {
+        _segments = new TextSegmentCollection<TextSegment>(document);
+        _fill = fill;
+    }
+
+    public ScriptEditorPalette Palette { get; set; } = ScriptEditorPalette.From(null, null);
+
+    public KnownLayer Layer => KnownLayer.Selection;
+
+    /// <summary>替换全部标记；前后都为空时返回 false，不用重画。</summary>
+    public bool Set(IReadOnlyList<RoslynScriptTextSpan> spans)
+    {
+        if (_segments.Count == 0 && spans.Count == 0) return false;
+        _segments.Clear();
+        foreach (var span in spans) _segments.Add(new TextSegment { StartOffset = span.Start, Length = span.Length });
+        return true;
+    }
+
+    public void Draw(TextView textView, DrawingContext drawingContext)
+    {
+        if (_segments.Count == 0 || !textView.VisualLinesValid || textView.VisualLines.Count == 0) return;
+        var first = textView.VisualLines[0].FirstDocumentLine.Offset;
+        var last = textView.VisualLines[textView.VisualLines.Count - 1].LastDocumentLine.EndOffset;
+        var builder = new BackgroundGeometryBuilder { CornerRadius = 2, AlignToWholePixels = true };
+        foreach (var segment in _segments.FindOverlappingSegments(first, last - first))
+        {
+            if (segment.Length == 0) continue;
+            builder.AddSegment(textView, segment);
+            builder.CloseFigure();
+        }
+        if (builder.CreateGeometry() is { } geometry) drawingContext.DrawGeometry(_fill(Palette), null, geometry);
     }
 }
 

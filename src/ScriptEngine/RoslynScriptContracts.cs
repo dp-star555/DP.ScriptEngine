@@ -21,7 +21,7 @@ public sealed class RoslynScriptEnvironment
     /// </summary>
     public IReadOnlyList<Assembly> References { get; init; } = Array.Empty<Assembly>();
 
-    /// <summary>需要参与编译和运行时解析的显式 DLL 路径。</summary>
+    /// <summary>需要参与编译和运行时解析的显式 DLL 路径；相对路径以程序所在目录为准。</summary>
     public IReadOnlyList<string> ReferencePaths { get; init; } = Array.Empty<string>();
 
     /// <summary>是否递归发现显式 DLL 同目录中的私有托管依赖，默认为 true。</summary>
@@ -225,6 +225,9 @@ public sealed record RoslynScriptSignatureHelp(
     int ApplicableSpanStart,
     IReadOnlyList<string> Overloads);
 
+/// <summary>源码中的一段位置。</summary>
+public sealed record RoslynScriptTextSpan(int Start, int Length);
+
 /// <summary>源码符号的快速信息。</summary>
 public sealed record RoslynScriptQuickInfo(
     string DisplayText,
@@ -245,6 +248,7 @@ public sealed class RoslynScriptServiceOptions
     private int _analysisCacheCapacity = 12;
     private int _compilationCacheCapacity = 512;
     private int _runtimeSlotCapacity = 512;
+    private TimeSpan _loopStopDelay = TimeSpan.FromSeconds(5);
 
     /// <summary>诊断、补全、高亮等共享的 Roslyn 分析快照上限。</summary>
     public int AnalysisCacheCapacity
@@ -269,6 +273,18 @@ public sealed class RoslynScriptServiceOptions
     {
         get => _runtimeSlotCapacity;
         init => _runtimeSlotCapacity = value is >= 1 and <= 4096
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+
+    /// <summary>
+    /// 脚本取消（停止、超时）后，还在循环的脚本再过多久强制停止，默认 5 秒，留给脚本自己收尾。
+    /// <see cref="Timeout.InfiniteTimeSpan"/> 表示不强制停止。断点调试时不强制停止。
+    /// </summary>
+    public TimeSpan LoopStopDelay
+    {
+        get => _loopStopDelay;
+        init => _loopStopDelay = value >= TimeSpan.Zero || value == Timeout.InfiniteTimeSpan
             ? value
             : throw new ArgumentOutOfRangeException(nameof(value));
     }

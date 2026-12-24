@@ -71,7 +71,7 @@ internal sealed class ScriptEnvironmentSnapshot
         var platform = PlatformReferences.Value;
         var explicitReferencePaths = environment.ReferencePaths
             .Where(item => !string.IsNullOrWhiteSpace(item))
-            .Select(Path.GetFullPath)
+            .Select(RoslynScriptReferenceInspector.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         var missingExplicitPath = explicitReferencePaths.FirstOrDefault(path => !File.Exists(path));
@@ -157,7 +157,7 @@ internal sealed class ScriptEnvironmentSnapshot
     public string ComputeProjectRevision(IReadOnlyList<RoslynScriptSourceFile> files)
     {
         var material = new StringBuilder(
-            "RoslynScript-v4\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Debug\n"
+            "RoslynScript-v5\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Debug\n"
             + Fingerprint);
         foreach (var file in files.OrderBy(item => item.FileName, StringComparer.OrdinalIgnoreCase))
         {

@@ -382,7 +382,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         {
             var diagnostics = await ScriptService.GetProjectDiagnosticsAsync(project, ScriptEnvironment, cancellation.Token);
             if (_disposed || cancellation.IsCancellationRequested || !string.Equals(signature, Signature(CreateProjectSnapshot()), StringComparison.Ordinal)) return;
-            ShowDiagnostics(diagnostics);
+            ShowDiagnostics(diagnostics, analyzed: true);
             DiagnosticsUpdated?.Invoke(this, new ScriptDiagnosticsUpdatedEventArgs(diagnostics));
         }
         catch (OperationCanceledException)
@@ -395,18 +395,20 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         }
     }
 
-    /// <summary>按文件名把诊断显示到对应文件。</summary>
-    public void ShowDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics)
+    /// <summary>按文件名把一次编译或运行的诊断显示到对应文件；不属于某个文件的显示在当前文件的错误列表里。</summary>
+    public void ShowDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics) => ShowDiagnostics(diagnostics, analyzed: false);
+
+    private void ShowDiagnostics(IEnumerable<RoslynScriptDiagnostic> diagnostics, bool analyzed)
     {
         _projectDiagnostics = diagnostics.ToArray();
-        var grouped = _projectDiagnostics
-            .Where(item => item.Origin == RoslynScriptDiagnosticOrigin.UserSource)
-            .GroupBy(item => item.SourceName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
-        foreach (var page in Pages)
+        var pages = Pages.ToArray();
+        var grouped = _projectDiagnostics.ToLookup(item =>
+            pages.FirstOrDefault(page => string.Equals(page.FileName, item.SourceName, StringComparison.OrdinalIgnoreCase)) ?? ActivePage);
+        foreach (var page in pages)
         {
-            var fileDiagnostics = grouped.TryGetValue(page.FileName, out var items) ? items : Array.Empty<RoslynScriptDiagnostic>();
-            page.Editor.ShowDiagnostics(fileDiagnostics);
+            var fileDiagnostics = grouped[page].ToArray();
+            if (analyzed) page.Editor.ShowAnalyzedDiagnostics(fileDiagnostics);
+            else page.Editor.ShowDiagnostics(fileDiagnostics);
             page.ErrorCount = fileDiagnostics.Count(item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
             page.UpdateHeader();
         }

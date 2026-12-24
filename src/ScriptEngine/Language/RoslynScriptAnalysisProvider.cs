@@ -145,6 +145,12 @@ internal sealed class RoslynScriptAnalysisSnapshot
         Documents = documents;
     }
 
+    private IReadOnlyList<RoslynScriptDiagnostic>? _diagnostics;
+
+    /// <summary>用户源码的编译诊断；实时检查和编译共用一次结果。</summary>
+    public IReadOnlyList<RoslynScriptDiagnostic> GetDiagnostics(CancellationToken cancellationToken) =>
+        _diagnostics ??= RoslynDiagnosticMapper.Map(Compilation.GetDiagnostics(cancellationToken));
+
     public string Revision { get; }
     public CSharpCompilation Compilation { get; }
     public IReadOnlyList<RoslynScriptAnalysisDocument> Documents { get; }
