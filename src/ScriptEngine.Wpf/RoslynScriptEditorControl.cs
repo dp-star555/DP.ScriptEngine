@@ -13,6 +13,7 @@ using ICSharpCode.AvalonEdit.Rendering;
 using ScriptEngine.Workspaces;
 using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
 using SyntaxFacts = Microsoft.CodeAnalysis.CSharp.SyntaxFacts;
+using ScriptEngine.Language;
 
 namespace ScriptEngine.Wpf;
 
@@ -26,7 +27,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private const double DefaultFontSize = 14;
     private readonly TextEditor _editor = new();
     private readonly ScriptDiagnosticOverviewBar _overview = new();
-    private readonly ScriptDebugBar _debugBar;
+    private readonly ScriptBreakpointMargin _breakpoints;
+    private readonly LineNumberMargin? _lineNumbers;
     private readonly ScriptHighlightColorizer _colorizer = new();
     private readonly ScriptDiagnosticRenderer _diagnosticRenderer;
     private readonly ScriptBraceRenderer _braceRenderer = new();
@@ -53,7 +55,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private ScriptEditorPalette _palette = ScriptEditorPalette.From(null, null);
     private RoslynScriptEnvironment _scriptEnvironment = new();
     private IRoslynScriptCompletionProvider? _completionProvider;
-    private Func<RoslynScriptDebugSource>? _debugSource;
+    private string? _scriptId;
     private RoslynScriptService _scriptService = new();
     private bool _ownsScriptService = true;
     private bool _autoCompletionEnabled = true;
@@ -66,6 +68,9 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private bool _syntaxRunning;
     private bool _runtimeErrorTouched;
     private bool _warmedUp;
+    private bool _publishingBreakpoints;
+    private bool _replacedAll;
+    private bool _chordStarted;
     private int _textVersion;
     private int _diagnosedLineCount;
     private int _zoom;
@@ -100,15 +105,16 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         // 行号左侧留白，行号和折叠标记之间不要自带的虚线。
         foreach (var margin in _editor.TextArea.LeftMargins)
         {
-            if (margin is LineNumberMargin numbers) numbers.Margin = new Thickness(12, 0, 6, 0);
+            if (margin is LineNumberMargin numbers) _lineNumbers = numbers;
             else if (margin is System.Windows.Shapes.Line line) line.Visibility = Visibility.Collapsed;
         }
 
-        _debugBar = new ScriptDebugBar(StartDebuggingAsync);
+        _breakpoints = new ScriptBreakpointMargin(_editor.Document);
+        _breakpoints.LineClicked += (_, line) => ToggleBreakpoint(line);
+        _editor.TextArea.LeftMargins.Insert(0, _breakpoints);
+        ScriptId = null;
         _findBar = new ScriptFindBar(this);
         var layout = new DockPanel();
-        DockPanel.SetDock(_debugBar, Dock.Top);
-        layout.Children.Add(_debugBar);
         DockPanel.SetDock(_overview, Dock.Right);
         DockPanel.SetDock(_statusBar, Dock.Bottom);
         layout.Children.Add(_statusBar);
@@ -160,6 +166,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.Document.Changed += (_, e) =>
         {
             _textVersion++;
+            _replacedAll |= e.Offset == 0 && e.RemovalLength > 0 && e.InsertionLength == TextLength;
             if (!_settingText) _colorizer.Shift(e.Offset, e.RemovalLength, e.InsertionLength, e.InsertedText.IndexOf('\n', 0, e.InsertionLength) >= 0);
         };
         _editor.Document.TextChanged += (_, _) => OnDocumentChanged();
@@ -194,8 +201,16 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.ContextMenuOpening += (_, _) => _editor.ContextMenu = CreateContextMenu();
         _editor.ContextMenu = new ContextMenu();
         ApplyAppearance();
+        // 断点是进程级的：只在控件显示期间订阅，避免静态事件一直引用已关闭的编辑器。
+        Loaded += (_, _) =>
+        {
+            RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
+            RoslynScriptDebugging.BreakpointsChanged += OnBreakpointsChanged;
+            ShowBreakpoints();
+        };
         Unloaded += (_, _) =>
         {
+            RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
             ClearCompletionState();
             _callTip.Hide();
         };
@@ -327,15 +342,18 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     }
 
     /// <summary>
-    /// 点“调试”时提供要调试的脚本：执行时使用的标识和源码。设置后编辑器顶部显示“调试 / 结束调试”，为空时不显示。
+    /// 执行这份脚本时使用的稳定标识。设置后左侧显示断点栏，断点按标识保存在 <see cref="RoslynScriptDebugging"/> 里，
+    /// 重新打开编辑器仍在；为空时不能设置断点。
     /// </summary>
-    public Func<RoslynScriptDebugSource>? DebugSource
+    public string? ScriptId
     {
-        get => _debugSource;
+        get => _scriptId;
         set
         {
-            _debugSource = value;
-            _debugBar.Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
+            _scriptId = string.IsNullOrWhiteSpace(value) ? null : value;
+            _breakpoints.Visibility = _scriptId is null ? Visibility.Collapsed : Visibility.Visible;
+            if (_lineNumbers is not null) _lineNumbers.Margin = new Thickness(_scriptId is null ? 12 : 2, 0, 6, 0);
+            ShowBreakpoints();
         }
     }
 
@@ -360,9 +378,11 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             _settingText = true;
             try { _editor.Document.Text = value; }
             finally { _settingText = false; }
-            _editor.CaretOffset = 0;
+            _editor.Select(0, 0);
             // 换了一份源码，上一份的错误不再适用。
             SetDiagnostics(Array.Empty<RoslynScriptDiagnostic>());
+            _replacedAll = false;
+            ShowBreakpoints();
             _colorizer.SetSyntax(ScriptService.GetSyntacticHighlightSpans(value), TextLength);
             _editor.TextArea.TextView.Redraw();
             ApplyFolding(ScriptService.GetFoldingSpans(value));
@@ -608,36 +628,67 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         return true;
     }
 
-    /// <summary>切换选中行的 // 注释（一次撤销）。</summary>
+    /// <summary>选中的行都已注释时取消注释，否则加上注释（一次撤销）。</summary>
     public void ToggleLineComment()
     {
+        var lines = SelectedCodeLines();
+        if (lines.Length > 0 && lines.All(line => _editor.Document.GetText(line).TrimStart().StartsWith("//", StringComparison.Ordinal))) UncommentLines();
+        else CommentLines();
+    }
+
+    /// <summary>给选中的行加上 // 注释，没有选中时是光标所在的行；空行跳过（一次撤销）。</summary>
+    public void CommentLines()
+    {
         var document = _editor.Document;
-        var startLine = document.GetLineByOffset(_editor.SelectionLength > 0 ? _editor.SelectionStart : _editor.CaretOffset).LineNumber;
-        var selectionEnd = _editor.SelectionLength > 0 ? _editor.SelectionStart + _editor.SelectionLength : _editor.CaretOffset;
-        var endLineRecord = document.GetLineByOffset(selectionEnd);
-        var endLine = endLineRecord.LineNumber;
-        if (_editor.SelectionLength > 0 && selectionEnd == endLineRecord.Offset && endLine > startLine) endLine--;
-        var lines = Enumerable.Range(startLine, endLine - startLine + 1)
+        var lines = SelectedCodeLines();
+        if (lines.Length == 0) return;
+        // 注释符对齐在缩进最少的那一行，块里的缩进不变。
+        var column = lines.Min(line => TextUtilities.GetLeadingWhitespace(document, line).Length);
+        ApplyChanges(lines.Select(line => new RoslynScriptTextChange(line.Offset + column, 0, "// ")));
+    }
+
+    /// <summary>去掉选中行的 // 注释，没有注释的行不变（一次撤销）。</summary>
+    public void UncommentLines()
+    {
+        var document = _editor.Document;
+        ApplyChanges(SelectedCodeLines()
+            .Select(line => (Start: TextUtilities.GetLeadingWhitespace(document, line).EndOffset, End: line.EndOffset))
+            .Where(line => line.End - line.Start >= 2 && document.GetText(line.Start, 2) == "//")
+            .Select(line => new RoslynScriptTextChange(line.Start, line.End - line.Start > 2 && document.GetCharAt(line.Start + 2) == ' ' ? 3 : 2, string.Empty))
+            .ToArray());
+    }
+
+    /// <summary>选中范围内有内容的行；选到下一行行首时不算下一行。</summary>
+    private DocumentLine[] SelectedCodeLines()
+    {
+        var document = _editor.Document;
+        var first = document.GetLineByOffset(_editor.SelectionLength > 0 ? _editor.SelectionStart : _editor.CaretOffset).LineNumber;
+        var end = _editor.SelectionLength > 0 ? _editor.SelectionStart + _editor.SelectionLength : _editor.CaretOffset;
+        var lastLine = document.GetLineByOffset(end);
+        var last = lastLine.LineNumber > first && end == lastLine.Offset ? lastLine.LineNumber - 1 : lastLine.LineNumber;
+        return Enumerable.Range(first, last - first + 1)
             .Select(document.GetLineByNumber)
             .Where(line => !string.IsNullOrWhiteSpace(document.GetText(line)))
             .ToArray();
-        if (lines.Length == 0) return;
-        var uncomment = lines.All(line => document.GetText(line).TrimStart().StartsWith("//", StringComparison.Ordinal));
-        document.BeginUpdate();
-        try
-        {
-            foreach (var line in lines.AsEnumerable().Reverse())
-            {
-                var content = TextUtilities.GetLeadingWhitespace(document, line).EndOffset;
-                if (!uncomment) document.Insert(content, "// ");
-                else if (document.GetText(content, Math.Min(2, line.EndOffset - content)) == "//")
-                    document.Remove(content, content + 2 < line.EndOffset && document.GetCharAt(content + 2) == ' ' ? 3 : 2);
-            }
-        }
-        finally
-        {
-            document.EndUpdate();
-        }
+    }
+
+    /// <summary>加上或去掉断点（F9）；这一行没有可停的语句时移到后面第一条语句。</summary>
+    /// <param name="line">从 1 开始的行号，默认光标所在的行。</param>
+    /// <returns>没有设置 <see cref="ScriptId"/>，或附近没有可停的语句时返回 false。</returns>
+    public bool ToggleBreakpoint(int? line = null)
+    {
+        if (_scriptId is null || RoslynScriptService.GetBreakpointLine(ScriptText, line ?? _editor.TextArea.Caret.Line) is not { } target) return false;
+        _breakpoints.Toggle(target, BreakpointFileName);
+        PublishBreakpoints();
+        return true;
+    }
+
+    /// <summary>去掉这个文件的全部断点。</summary>
+    public void ClearBreakpoints()
+    {
+        if (_scriptId is null || _breakpoints.IsEmpty) return;
+        _breakpoints.Clear();
+        PublishBreakpoints();
     }
 
     /// <summary>移除所有行末空白，返回移除的字符数。</summary>
@@ -782,6 +833,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
         _highlightTimer.Stop();
         _completionTimer.Stop();
         _diagnosticTimer.Stop();
@@ -826,7 +878,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _overview.Palette = _palette;
         _occurrences.Palette = _palette;
         _matches.Palette = _palette;
-        _debugBar.ApplyPalette(_palette);
+        _breakpoints.Palette = _palette;
+        _breakpoints.InvalidateVisual();
         _statusBar.ApplyPalette(_palette);
         _findBar.ApplyPalette(_palette);
         _editor.Background = _palette.BackgroundBrush;
@@ -846,13 +899,65 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.TextView.Redraw();
     }
 
-    private Task StartDebuggingAsync() =>
-        _debugSource is { } source ? RoslynScriptDebugging.StartAsync(source()) : Task.CompletedTask;
+    /// <summary>断点所属的文件名；多文件项目里是标签对应的文件。</summary>
+    internal string BreakpointFileName { get; set; } = RoslynScriptBreakpoint.DefaultFileName;
+
+    /// <summary>文件改名时断点跟着改到新的文件名下。</summary>
+    internal void RenameBreakpointFile(string fileName)
+    {
+        var breakpoints = _breakpoints.Current().Select(item => item with { FileName = fileName }).ToArray();
+        _breakpoints.Clear();
+        PublishBreakpoints();
+        BreakpointFileName = fileName;
+        _breakpoints.Show(breakpoints);
+        PublishBreakpoints();
+    }
+
+    private void ShowBreakpoints()
+    {
+        if (_scriptId is not null) _breakpoints.Show(RoslynScriptDebugging.GetBreakpoints(_scriptId).Where(IsInThisFile));
+        else _breakpoints.Clear();
+    }
+
+    private void PublishBreakpoints()
+    {
+        if (_scriptId is null) return;
+        _publishingBreakpoints = true;
+        try
+        {
+            RoslynScriptDebugging.SetBreakpoints(
+                _scriptId,
+                RoslynScriptDebugging.GetBreakpoints(_scriptId).Where(item => !IsInThisFile(item)).Concat(_breakpoints.Current()));
+        }
+        finally
+        {
+            _publishingBreakpoints = false;
+        }
+    }
+
+    private bool IsInThisFile(RoslynScriptBreakpoint breakpoint) =>
+        string.Equals(breakpoint.FileName, BreakpointFileName, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>断点在别处改动或被停用（可能在脚本线程上）。</summary>
+    private void OnBreakpointsChanged(object? sender, string scriptId)
+    {
+        if (_publishingBreakpoints && Dispatcher.CheckAccess()) return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!_disposed && string.Equals(scriptId, _scriptId, StringComparison.Ordinal)) ShowBreakpoints();
+        }));
+    }
 
     private void OnDocumentChanged()
     {
         _input.Reset();
         if (_settingText) return;
+        if (!_breakpoints.IsEmpty)
+        {
+            if (_replacedAll) _breakpoints.Restore();
+            PublishBreakpoints();
+        }
+        _replacedAll = false;
         _completionTimer.Stop();
         _completionCancellation?.Cancel();
         if (_completion.IsOpen) _completion.UpdateFilter(CurrentCompletionFilter());
@@ -1025,6 +1130,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         var character = e.Text is "\r\n" or "\r" ? '\n' : e.Text[e.Text.Length - 1];
         InsertAutomaticPair(character);
         ApplyAutomaticIndent(character);
+        if (character == '/') InsertDocumentationTemplate();
+        else if (character == '\n') ContinueDocumentationComment();
         CharacterEntered?.Invoke(this, character);
         ScheduleAutomaticCompletion(character);
         if (character is '(' or ',') _ = ShowSignatureHelpAsync();
@@ -1033,11 +1140,34 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        // 中文输入法打开时，组合键报告为 ImeProcessed，真正的键在 ImeProcessedKey 里。
         var modifiers = Keyboard.Modifiers;
+        var key = e.Key switch
+        {
+            Key.System => e.SystemKey,
+            Key.ImeProcessed when (modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0 => e.ImeProcessedKey,
+            _ => e.Key
+        };
         var control = (modifiers & ModifierKeys.Control) != 0;
         var shift = (modifiers & ModifierKeys.Shift) != 0;
         var alt = (modifiers & ModifierKeys.Alt) != 0;
+        if (key is not (Key.LeftCtrl or Key.RightCtrl))
+        {
+            // Visual Studio 的两段快捷键：Ctrl+K 之后再按 Ctrl+C、Ctrl+U 或 Ctrl+D。
+            var second = _chordStarted;
+            _chordStarted = !second && control && !shift && !alt && key == Key.K;
+            if (_chordStarted || second && control && key switch
+                {
+                    Key.C => Run(CommentLines),
+                    Key.U => Run(UncommentLines),
+                    Key.D => Run(() => FormatDocument()),
+                    _ => false
+                })
+            {
+                e.Handled = true;
+                return;
+            }
+        }
         if (key == Key.Tab && TryHandleSnippetTab(control, alt, shift))
         {
             e.Handled = true;
@@ -1077,6 +1207,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             (true, false, false, Key.H) => Run(() => ShowFindReplace(showReplace: true)),
             (false, _, false, Key.F3) => Run(() => FindAgain(forward: !shift)),
             (false, _, false, Key.F8) => Run(() => GoToDiagnostic(forward: !shift)),
+            (false, false, false, Key.F9) when _scriptId is not null => Run(() => ToggleBreakpoint()),
+            (true, true, false, Key.F9) when _scriptId is not null => Run(ClearBreakpoints),
             (true, false, false, Key.G) => Run(PromptGoToLine),
             (true, true, false, Key.F) => Run(() => FormatDocument()),
             (true, false, false, Key.OemPeriod) when CodeFixRequested is not null => Run(RequestCodeFix),
@@ -1217,6 +1349,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             var text = help.DisplayText;
             if (help.Overloads.Count > 1) text += $"\n（另有 {help.Overloads.Count - 1} 个重载）";
             var parameter = help.Parameters.Count == 0 ? null : help.Parameters[Math.Min(help.ActiveParameter, help.Parameters.Count - 1)];
+            if (!string.IsNullOrWhiteSpace(help.Documentation)) text += "\n" + help.Documentation;
             if (!string.IsNullOrWhiteSpace(parameter?.Documentation)) text += "\n" + parameter!.Name + "：" + parameter.Documentation;
             _callTip.Show(_editor.TextArea.TextView, CaretRect(help.ApplicableSpanStart), text, CallTipPurpose.Signature, _palette, parameter?.DisplayText);
         }
@@ -1281,12 +1414,19 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         if (FindReferencesRequested is not null) menu.Items.Add(MenuItem("查找所有引用", "Shift+F12", RequestFindReferences));
         if (CodeFixRequested is not null) menu.Items.Add(MenuItem("项目代码修复…", "Ctrl+.", RequestCodeFix));
         menu.Items.Add(new Separator());
+        if (_scriptId is not null)
+        {
+            menu.Items.Add(MenuItem("断点", "F9", () => ToggleBreakpoint()));
+            menu.Items.Add(MenuItem("清除全部断点", "Ctrl+Shift+F9", ClearBreakpoints, !_breakpoints.IsEmpty));
+            menu.Items.Add(new Separator());
+        }
         menu.Items.Add(MenuItem("剪切", "Ctrl+X", Cut, _editor.SelectionLength > 0));
         menu.Items.Add(MenuItem("复制", "Ctrl+C", Copy));
         menu.Items.Add(MenuItem("粘贴", "Ctrl+V", Paste, Clipboard.ContainsText()));
         menu.Items.Add(new Separator());
         menu.Items.Add(MenuItem("格式化文档", "Ctrl+Shift+F", () => FormatDocument()));
-        menu.Items.Add(MenuItem("切换行注释", "Ctrl+/", ToggleLineComment));
+        menu.Items.Add(MenuItem("注释选中的行", "Ctrl+K, Ctrl+C", CommentLines));
+        menu.Items.Add(MenuItem("取消注释", "Ctrl+K, Ctrl+U", UncommentLines));
         menu.Items.Add(MenuItem("全部折叠", null, CollapseAllFolds, _folding.AllFoldings.Any()));
         menu.Items.Add(MenuItem("全部展开", null, ExpandAllFolds, _folding.AllFoldings.Any()));
         menu.Items.Add(new Separator());
@@ -1367,6 +1507,31 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         {
             _insertingPair = false;
         }
+    }
+
+    /// <summary>在声明上一行输入第三个斜杠时补全注释模板。</summary>
+    private void InsertDocumentationTemplate()
+    {
+        var caret = CaretOffset;
+        if (caret < 3 || _editor.Document.GetText(caret - 3, 3) != "///"
+            || DocumentationCommentTemplate.Create(ScriptText, caret) is not { } template) return;
+        _editor.Document.Insert(caret, template.Text);
+        _editor.CaretOffset = caret + template.CaretOffset;
+    }
+
+    /// <summary>在 /// 注释里换行时，新行接着写注释。</summary>
+    private void ContinueDocumentationComment()
+    {
+        var document = _editor.Document;
+        var line = document.GetLineByOffset(CaretOffset);
+        if (line.PreviousLine is not { } previous) return;
+        var text = document.GetText(previous);
+        var trimmed = text.TrimStart();
+        if (!trimmed.StartsWith("///", StringComparison.Ordinal) || document.GetText(line).TrimStart().StartsWith("///", StringComparison.Ordinal)) return;
+        var whitespace = TextUtilities.GetLeadingWhitespace(document, line);
+        var prefix = text.Substring(0, text.Length - trimmed.Length) + "/// ";
+        document.Replace(whitespace, prefix);
+        _editor.CaretOffset = line.Offset + prefix.Length;
     }
 
     private bool ShouldPairQuote(char quote, int caret)

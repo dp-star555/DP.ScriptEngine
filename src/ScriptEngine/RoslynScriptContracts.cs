@@ -223,7 +223,8 @@ public sealed record RoslynScriptSignatureHelp(
     IReadOnlyList<RoslynScriptParameterInfo> Parameters,
     int ActiveParameter,
     int ApplicableSpanStart,
-    IReadOnlyList<string> Overloads);
+    IReadOnlyList<string> Overloads,
+    string? Documentation = null);
 
 /// <summary>源码中的一段位置。</summary>
 public sealed record RoslynScriptTextSpan(int Start, int Length);

@@ -70,7 +70,7 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
             foreach (var frame in new StackTrace(exception, fNeedFileInfo: false).GetFrames() ?? Array.Empty<StackFrame>())
             {
                 if (frame?.GetMethod() is not { } method || method.Module.Assembly != scriptAssembly) continue;
-                if (ReadSequencePoint(pdb, method.MetadataToken, frame.GetILOffset(), files, debug) is { } location)
+                if (ReadSequencePoint(pdb, method.MetadataToken, frame.GetILOffset(), exception is ScriptLoopStoppedException, files, debug) is { } location)
                     return location;
             }
         }
@@ -81,6 +81,7 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
         byte[] pdb,
         int methodToken,
         int offset,
+        bool inLoopCheck,
         IReadOnlyList<RoslynScriptSourceFile> files,
         ScriptDebugTarget? debug)
     {
@@ -93,8 +94,16 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
             SequencePoint? nearest = null;
             foreach (var point in information.GetSequencePoints())
             {
-                if (point.Offset > offset) break;
-                if (!point.IsHidden) nearest = point;
+                if (point.Offset <= offset)
+                {
+                    if (!point.IsHidden) nearest = point;
+                    continue;
+                }
+                // 断点调试的产物里，循环的判断没有自己的位置，用循环体里紧跟着的位置找回循环。
+                if (debug is null || !inLoopCheck) break;
+                if (point.IsHidden) continue;
+                nearest = point;
+                break;
             }
             if (nearest is not { } found) return null;
             var path = reader.GetString(reader.GetDocument(found.Document).Name);
@@ -106,9 +115,12 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
             var span = new LinePositionSpan(
                 new LinePosition(found.StartLine - 1, found.StartColumn - 1),
                 new LinePosition(found.EndLine - 1, found.EndColumn - 1));
-            // 正常执行的脚本在循环里加了取消判断，换回用户源码的列；断点调试用的是原样源码。
-            if (debug is null && LoopGuardedSource.Create(RoslynCompilationFactory.ParseUserSource(file)) is { } guarded)
-                span = guarded.Source.ToOriginal(span);
+            var tree = RoslynCompilationFactory.ParseUserSource(file);
+            // 正常执行的脚本在循环里加了取消判断，换回用户源码的列；断点调试的产物里位置已经是用户源码的。
+            if (debug is null)
+                span = LoopGuardedSource.Create(tree) is { } guarded ? guarded.Source.ToOriginal(span) : span;
+            else if (inLoopCheck)
+                span = DebugInstrumentedSource.FindLoop(tree, span.Start) ?? span;
             return new RoslynScriptErrorLocation(
                 file.FileName, span.Start.Line + 1, span.Start.Character + 1, span.End.Line + 1, span.End.Character + 1);
         }

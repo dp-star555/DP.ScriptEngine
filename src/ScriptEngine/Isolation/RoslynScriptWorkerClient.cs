@@ -54,21 +54,6 @@ public sealed record RoslynScriptWorkerResult(
 /// </summary>
 public static class RoslynScriptWorkerClient
 {
-    /// <summary>脚本调试打开时返回放开限制的选项：停在断点期间不超时，系统调试器也能在 Worker 的 Job 内启动。</summary>
-    internal static RoslynScriptWorkerOptions ApplyDebugging(RoslynScriptWorkerOptions options) =>
-        !RoslynScriptDebugging.IsEnabled ? options : new RoslynScriptWorkerOptions
-        {
-            WorkerPath = options.WorkerPath,
-            Timeout = TimeSpan.MaxValue,
-            MaximumWorkingSetBytes = 0,
-            MaximumCommittedMemoryBytes = 0,
-            MaximumOutputCharacters = options.MaximumOutputCharacters,
-            WorkingDirectory = options.WorkingDirectory,
-            UseWindowsJobObject = options.UseWindowsJobObject,
-            RequireWindowsJobObject = options.RequireWindowsJobObject,
-            MaximumProcessCount = 0
-        };
-
     /// <summary>启动 Worker、执行一次单文件脚本并在取消、超时或超出工作集时终止进程。</summary>
     public static Task<RoslynScriptWorkerResult> ExecuteAsync(
         string source,
@@ -109,7 +94,6 @@ public static class RoslynScriptWorkerClient
         if (options.MaximumOutputCharacters < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "Worker 输出上限必须大于零。");
 
-        options = ApplyDebugging(options);
         var workerPath = Path.GetFullPath(options.WorkerPath);
         if (!File.Exists(workerPath)) throw new FileNotFoundException("找不到脚本 Worker。", workerPath);
         var requestDirectory = Path.Combine(Path.GetTempPath(), "ScriptEngineWorker", Guid.NewGuid().ToString("N"));
@@ -247,7 +231,6 @@ public static class RoslynScriptWorkerClient
         lines.AddRange(environment.ReferencePaths.Select(item => "R|" + Encode(RoslynScriptReferenceInspector.GetFullPath(item))));
         lines.AddRange(environment.SecurityPolicy.DeniedNamespacePrefixes.Select(item => "N|" + Encode(item)));
         lines.AddRange(environment.SecurityPolicy.DeniedSymbolPrefixes.Select(item => "S|" + Encode(item)));
-        if (RoslynScriptDebugging.Session is { } debug) lines.Add("B|" + Encode(debug.Root));
         lines.Add("D|" + (environment.ResolveReferenceDependencies ? "1" : "0"));
         lines.Add("A|" + (environment.ValidateReferenceArchitecture ? "1" : "0"));
         File.WriteAllLines(Path.Combine(directory, "request.txt"), lines, new UTF8Encoding(false));

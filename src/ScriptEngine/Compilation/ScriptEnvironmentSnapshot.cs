@@ -157,7 +157,7 @@ internal sealed class ScriptEnvironmentSnapshot
     public string ComputeProjectRevision(IReadOnlyList<RoslynScriptSourceFile> files)
     {
         var material = new StringBuilder(
-            "RoslynScript-v5\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Debug\n"
+            "RoslynScript-v6\nLanguageVersion=Latest\nNullable=Enable\nOptimization=Debug\n"
             + Fingerprint);
         foreach (var file in files.OrderBy(item => item.FileName, StringComparer.OrdinalIgnoreCase))
         {
@@ -195,7 +195,7 @@ internal sealed class ScriptEnvironmentSnapshot
 
         // 平台引用在进程生命周期内不会变化，内容指纹和 Roslyn 元数据对象都只创建一次。
         var fingerprintMaterial = string.Join("\n", normalized.Select(path => path + ":" + GetFileHash(path)));
-        var metadataReferences = normalized.Select(path => MetadataReference.CreateFromFile(path)).ToArray();
+        var metadataReferences = normalized.Select(path => MetadataReference.CreateFromFile(path, documentation: ReferenceDocumentation.Find(path))).ToArray();
         var assemblyNames = normalized
             .Select(path => AssemblyName.GetAssemblyName(path).Name)
             .Where(name => !string.IsNullOrWhiteSpace(name))
@@ -335,19 +335,12 @@ internal sealed class ScriptEnvironmentSnapshot
             ?? throw new InvalidOperationException($"无法读取脚本引用程序集名称：{reference.Path}");
         var created = new ReferenceMetadataCacheEntry(
             reference.Hash,
-            MetadataReference.CreateFromFile(reference.Path, documentation: FindDocumentation(reference.Path)),
+            MetadataReference.CreateFromFile(reference.Path, documentation: ReferenceDocumentation.Find(reference.Path)),
             assemblyName);
         ReferenceMetadata[reference.Path] = created;
         ReferenceMetadataOrder.Enqueue(reference.Path);
         TrimCache(ReferenceMetadata, ReferenceMetadataOrder);
         return created;
-    }
-
-    /// <summary>DLL 旁边的同名 XML 注释文件，供补全和快速信息显示。</summary>
-    private static DocumentationProvider? FindDocumentation(string assemblyPath)
-    {
-        var path = Path.ChangeExtension(assemblyPath, ".xml");
-        return File.Exists(path) ? new XmlFileDocumentationProvider(path) : null;
     }
 
     private static void TrimCache<T>(

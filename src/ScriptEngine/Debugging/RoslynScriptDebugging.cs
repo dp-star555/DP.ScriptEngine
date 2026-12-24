@@ -1,134 +1,107 @@
-using System.Diagnostics;
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
 using ScriptEngine.Debugging;
 
 namespace ScriptEngine;
 
 /// <summary>
-/// 进程级脚本调试开关。打开后，进程内所有 <see cref="RoslynScriptService"/> 下一次执行脚本时改用 Debug 编译，
-/// 并把源码写到固定路径的 .cs 文件，在 Visual Studio 里打开该文件即可下断点。默认关闭，关闭时没有额外开销。
+/// 进程内各脚本的断点。有断点的脚本执行到那一行时停在调试器里：已附加的调试器直接停下，没有附加时由系统弹出调试器选择窗口。
+/// 停下后调试器打开的是脚本源码的只读副本，可以继续单步、看变量，或在那里再加断点。没有断点的脚本不受影响。
 /// </summary>
+/// <remarks>断点只保存在内存里，程序重启后清空。</remarks>
 public static class RoslynScriptDebugging
 {
     private static readonly object Gate = new();
+    private static readonly Dictionary<string, IReadOnlyList<RoslynScriptBreakpoint>> Scripts = new(StringComparer.Ordinal);
+    // 值表示断点已停用：用户取消了附加调试器，不再反复询问。
+    private static readonly ConcurrentDictionary<long, bool> Active = new();
     private static ScriptDebugSession? _session;
 
-    /// <summary>默认的源码和调试模块目录；路径固定，Visual Studio 重启后断点仍然有效。</summary>
+    /// <summary>源码副本和调试模块所在的目录；路径固定，调试器里加的断点下次仍然有效。</summary>
     public static string DefaultDirectory { get; } = Path.Combine(Path.GetTempPath(), "DP.ScriptEngine", "debug");
 
-    /// <summary>脚本调试打开或关闭后发生；在切换开关的线程上触发。</summary>
-    public static event EventHandler? EnabledChanged;
+    /// <summary>某个脚本的断点变化后发生，参数是脚本标识；在修改断点的线程或脚本线程上触发。</summary>
+    public static event EventHandler<string>? BreakpointsChanged;
 
-    /// <summary>脚本调试是否已打开。</summary>
-    public static bool IsEnabled => Session is not null;
+    /// <summary>脚本是否有会停下的断点，停用的不算。停在断点时时间照常流逝，宿主应据此不给脚本计超时。</summary>
+    public static bool HasBreakpoints(string scriptId) => GetBreakpoints(scriptId).Any(breakpoint => !IsSuspended(breakpoint));
 
-    /// <summary>
-    /// 脚本调试已打开并且已有调试器附加。停在断点时时间照常流逝，宿主应据此暂停脚本的超时计时。
-    /// </summary>
-    public static bool IsDebugging => IsEnabled && Debugger.IsAttached;
-
-    internal static ScriptDebugSession? Session => Volatile.Read(ref _session);
-
-    /// <summary>打开脚本调试；已经以同一目录打开时不做任何事。</summary>
-    /// <param name="directory">源码和调试模块目录；为空时使用 <see cref="DefaultDirectory"/>。</param>
-    public static void Enable(string? directory = null)
+    /// <summary>脚本的全部断点。</summary>
+    public static IReadOnlyList<RoslynScriptBreakpoint> GetBreakpoints(string scriptId)
     {
-        var root = Path.GetFullPath(string.IsNullOrWhiteSpace(directory) ? DefaultDirectory : directory);
-        bool opened;
-        lock (Gate)
-        {
-            if (_session is not null && string.Equals(_session.Root, root, StringComparison.OrdinalIgnoreCase)) return;
-            opened = _session is null;
-            Volatile.Write(ref _session, new ScriptDebugSession(root));
-        }
-        if (opened) EnabledChanged?.Invoke(null, EventArgs.Empty);
+        if (scriptId is null) throw new ArgumentNullException(nameof(scriptId));
+        lock (Gate) return Scripts.TryGetValue(scriptId, out var breakpoints) ? breakpoints : Array.Empty<RoslynScriptBreakpoint>();
     }
 
-    /// <summary>关闭脚本调试；脚本下一次执行时恢复 Release 编译。源码文件保留，便于再次调试时沿用断点。</summary>
-    public static void Disable()
-    {
-        lock (Gate)
-        {
-            if (_session is null) return;
-            Volatile.Write(ref _session, null);
-        }
-        EnabledChanged?.Invoke(null, EventArgs.Empty);
-    }
-
-    /// <summary>
-    /// 开始调试一段脚本：打开脚本调试，写出源码，附加调试器，再用系统关联的程序打开源码文件供下断点。
-    /// 之后由宿主照常执行脚本即可命中断点。
-    /// </summary>
-    /// <param name="source">要调试的脚本。</param>
-    /// <param name="fileName">要打开的源码文件；为空时打开第一个文件。</param>
-    /// <returns>调试器是否已附加；用户取消附加时恢复调用前的状态并返回 <see langword="false"/>。</returns>
-    public static Task<bool> StartAsync(RoslynScriptDebugSource source, string? fileName = null) =>
-        StartAsync(source, fileName, AttachDebugger, OpenFile);
-
-    internal static async Task<bool> StartAsync(
-        RoslynScriptDebugSource source,
-        string? fileName,
-        Func<bool> attach,
-        Action<string> open)
-    {
-        if (source is null) throw new ArgumentNullException(nameof(source));
-        var wasEnabled = IsEnabled;
-        var attached = false;
-        try
-        {
-            if (!wasEnabled) Enable();
-            var files = source.Project.GetValidatedFiles();
-            var paths = WriteSources(source.ScriptId, files);
-            var index = files.ToList().FindIndex(file => string.Equals(file.FileName, fileName, StringComparison.OrdinalIgnoreCase));
-            // 选择调试器的系统窗口会阻塞调用线程，放到后台避免界面卡住。
-            attached = await Task.Run(attach).ConfigureAwait(false);
-            if (attached) open(paths[Math.Max(0, index)]);
-            return attached;
-        }
-        finally
-        {
-            if (!attached && !wasEnabled) Disable();
-        }
-    }
-
-    /// <summary>
-    /// 把当前进程交给调试器：已附加时直接返回，否则由系统弹出调试器选择窗口，选择窗口关闭前阻塞当前线程。
-    /// </summary>
-    /// <returns>调试器是否已附加；用户取消时返回 <see langword="false"/>。</returns>
-    public static bool AttachDebugger()
-    {
-        if (!Debugger.IsAttached) Debugger.Launch();
-        return Debugger.IsAttached;
-    }
-
-    /// <summary>立即写出单文件脚本的调试源码，便于在第一次执行前打开文件下断点。</summary>
-    /// <param name="scriptId">执行该脚本时使用的稳定标识。</param>
-    /// <param name="source">执行时使用的完整源码。</param>
-    /// <returns>源码文件的绝对路径。</returns>
-    /// <exception cref="InvalidOperationException">脚本调试没有打开。</exception>
-    public static string WriteSource(string scriptId, string source) => WriteSources(
-        scriptId,
-        new[] { new RoslynScriptSourceFile("Program.cs", source ?? string.Empty) })[0];
-
-    /// <summary>立即写出多文件脚本项目的调试源码。</summary>
-    /// <param name="scriptId">执行该脚本时使用的稳定标识。</param>
-    /// <param name="project">执行时使用的脚本项目。</param>
-    /// <returns>按文件名排序的源码文件绝对路径。</returns>
-    /// <exception cref="InvalidOperationException">脚本调试没有打开。</exception>
-    public static IReadOnlyList<string> WriteSource(string scriptId, RoslynScriptProject project)
-    {
-        if (project is null) throw new ArgumentNullException(nameof(project));
-        return WriteSources(scriptId, project.GetValidatedFiles());
-    }
-
-    private static void OpenFile(string path)
-    {
-        using var opened = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-    }
-
-    private static IReadOnlyList<string> WriteSources(string scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
+    /// <summary>替换脚本的全部断点，下一次执行时生效；去掉的断点立即不再停下。</summary>
+    public static void SetBreakpoints(string scriptId, IEnumerable<RoslynScriptBreakpoint> breakpoints)
     {
         if (string.IsNullOrWhiteSpace(scriptId)) throw new ArgumentException("脚本标识不能为空。", nameof(scriptId));
-        var session = Session ?? throw new InvalidOperationException("脚本调试没有打开。");
-        return session.WriteSources(scriptId, files);
+        if (breakpoints is null) throw new ArgumentNullException(nameof(breakpoints));
+        var next = breakpoints.ToArray();
+        lock (Gate)
+        {
+            Scripts.TryGetValue(scriptId, out var current);
+            current ??= Array.Empty<RoslynScriptBreakpoint>();
+            if (current.SequenceEqual(next)) return;
+            foreach (var removed in current.Where(item => next.All(other => other.Id != item.Id))) Active.TryRemove(removed.Id, out _);
+            foreach (var added in next) Active.TryAdd(added.Id, false);
+            if (next.Length == 0) Scripts.Remove(scriptId);
+            else Scripts[scriptId] = next;
+        }
+        BreakpointsChanged?.Invoke(null, scriptId);
+    }
+
+    /// <summary>断点是否已停用：运行到它时没有附加调试器。去掉再加上即可恢复。</summary>
+    public static bool IsSuspended(RoslynScriptBreakpoint breakpoint) =>
+        Active.TryGetValue((breakpoint ?? throw new ArgumentNullException(nameof(breakpoint))).Id, out var suspended) && suspended;
+
+    /// <summary>执行一份源码时的调试目标；没有断点或断点所在的行都不在源码里时返回 null。</summary>
+    internal static ScriptDebugTarget? GetTarget(string? scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
+    {
+        if (scriptId is null) return null;
+        var breakpoints = GetBreakpoints(scriptId);
+        if (breakpoints.Count == 0) return null;
+        var lines = new List<ScriptBreakpointLine>(breakpoints.Count);
+        foreach (var breakpoint in breakpoints)
+        {
+            var file = files.FirstOrDefault(item => string.Equals(item.FileName, breakpoint.FileName, StringComparison.OrdinalIgnoreCase));
+            if (file is not null && breakpoint.Resolve(file.Source) is { } line)
+                lines.Add(new ScriptBreakpointLine(breakpoint.Id, file.FileName, line));
+        }
+        return lines.Count == 0 ? null : new ScriptDebugTarget(GetSession(), scriptId, lines);
+    }
+
+    internal static bool ShouldBreak(long id) => Active.TryGetValue(id, out var suspended) && !suspended;
+
+    internal static void Suspend(long id)
+    {
+        if (!Active.TryUpdate(id, true, false)) return;
+        string? scriptId;
+        lock (Gate) scriptId = Scripts.FirstOrDefault(item => item.Value.Any(breakpoint => breakpoint.Id == id)).Key;
+        if (scriptId is not null) BreakpointsChanged?.Invoke(null, scriptId);
+    }
+
+    /// <summary>有断点因为没有附加调试器而停用时的提示。</summary>
+    internal static RoslynScriptDiagnostic? GetSuspendedWarning(ScriptDebugTarget target) =>
+        target.Breakpoints.FirstOrDefault(item => Active.TryGetValue(item.Id, out var suspended) && suspended) is not { } breakpoint
+            ? null
+            : new RoslynScriptDiagnostic(
+                "SE1003",
+                DiagnosticSeverity.Warning,
+                $"第 {breakpoint.Line} 行的断点没有停下：没有附加调试器。去掉断点再加上可以重试。",
+                0,
+                0,
+                Origin: RoslynScriptDiagnosticOrigin.Infrastructure);
+
+    /// <summary>更换调试文件目录，测试用。</summary>
+    internal static void UseDirectory(string? directory)
+    {
+        lock (Gate) _session = directory is null ? null : new ScriptDebugSession(Path.GetFullPath(directory));
+    }
+
+    private static ScriptDebugSession GetSession()
+    {
+        lock (Gate) return _session ??= new ScriptDebugSession(DefaultDirectory);
     }
 }

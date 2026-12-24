@@ -11,7 +11,8 @@ namespace ScriptEngine.Compilation;
 /// </summary>
 internal sealed class LoopGuardedSource
 {
-    private const string Guard =
+    /// <summary>循环体开头执行的判断。</summary>
+    internal const string Guard =
         "if(global::ScriptEngine.ScriptLoopGuard.Pending!=0)global::ScriptEngine.ScriptLoopGuard.Check();";
 
     private readonly SourceText _original;
@@ -37,15 +38,7 @@ internal sealed class LoopGuardedSource
         // finally 里的循环在收尾，不打断。
         foreach (var node in tree.GetRoot(cancellationToken).DescendantNodes(node => node is not FinallyClauseSyntax))
         {
-            var body = node switch
-            {
-                WhileStatementSyntax loop => loop.Statement,
-                DoStatementSyntax loop => loop.Statement,
-                ForStatementSyntax loop => loop.Statement,
-                CommonForEachStatementSyntax loop => loop.Statement,
-                _ => null
-            };
-            if (body is null) continue;
+            if (GetLoopBody(node) is not { } body) continue;
             if (body is BlockSyntax block)
             {
                 insertions.Add(new Insertion(block.OpenBraceToken.Span.End, Guard, node.Span));
@@ -73,6 +66,16 @@ internal sealed class LoopGuardedSource
         return (new LoopGuardedSource(original, guarded, ordered, hasEmptyLoop),
             CSharpSyntaxTree.ParseText(guarded, RoslynCompilationFactory.ParseOptions, tree.FilePath, cancellationToken));
     }
+
+    /// <summary>循环语句的循环体；不是循环时返回 null。</summary>
+    internal static StatementSyntax? GetLoopBody(SyntaxNode node) => node switch
+    {
+        WhileStatementSyntax loop => loop.Statement,
+        DoStatementSyntax loop => loop.Statement,
+        ForStatementSyntax loop => loop.Statement,
+        CommonForEachStatementSyntax loop => loop.Statement,
+        _ => null
+    };
 
     /// <summary>把编译产物里的位置换回用户源码；落在插入的判断上时返回那个循环的位置。</summary>
     public LinePositionSpan ToOriginal(LinePositionSpan guarded)

@@ -34,7 +34,8 @@ internal sealed class RoslynScriptCompiler
         var revision = environment.ComputeProjectRevision(files);
         if (debug is not null)
             revision = ScriptEnvironmentSnapshot.ComputeHash(
-                revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId));
+                revision + "\nSourceDirectory=" + debug.Session.GetSourceDirectory(debug.ScriptId)
+                + string.Concat(debug.Breakpoints.Select(item => $"\nBreakpoint={item.Id}:{item.FileName}:{item.Line}")));
         if (_completedCache.TryGetValue(revision, out var cached)) return cached;
 
         var result = await Task.Run(
@@ -148,7 +149,8 @@ internal sealed class RoslynScriptCompiler
     }
 
     /// <summary>
-    /// 从已通过检查的编译派生调试版本：用户源码换成磁盘绝对路径供断点匹配，并嵌入 PDB，磁盘文件缺失时仍能看到源码。
+    /// 从已通过检查的编译派生调试版本：加上断点和循环的取消判断，位置仍对应用户源码；
+    /// 用户源码换成磁盘绝对路径并嵌入 PDB，磁盘文件缺失时仍能看到源码。
     /// </summary>
     private static (CSharpCompilation Compilation, IReadOnlyList<EmbeddedText>? EmbeddedTexts, bool HidesWarnings) CreateDebugCompilation(
         RoslynScriptAnalysisSnapshot analysis,
@@ -158,16 +160,18 @@ internal sealed class RoslynScriptCompiler
     {
         var compilation = analysis.Compilation;
         var embeddedTexts = new List<EmbeddedText>(analysis.Documents.Count);
+        var hidesWarnings = false;
         foreach (var document in analysis.Documents)
         {
             var path = debug.Session.GetSourcePath(debug.ScriptId, document.FileName);
             var text = SourceText.From(document.Tree.GetText(cancellationToken).ToString(), Encoding.UTF8, SourceHashAlgorithm.Sha256);
-            compilation = compilation.ReplaceSyntaxTree(
-                document.Tree,
-                CSharpSyntaxTree.ParseText(text, RoslynCompilationFactory.ParseOptions, path, cancellationToken));
+            var instrumented = DebugInstrumentedSource.Create(document.Tree, path, debug.GetLines(document.FileName), cancellationToken);
+            compilation = compilation.ReplaceSyntaxTree(document.Tree, instrumented.Tree);
+            hidesWarnings |= instrumented.HasEmptyLoop;
+            // 嵌入的是原始源码：PDB 里的校验和因此与磁盘上的副本一致。
             embeddedTexts.Add(EmbeddedText.FromSource(path, text));
         }
-        return (compilation.WithAssemblyName(assemblyName), embeddedTexts, false);
+        return (compilation.WithAssemblyName(assemblyName), embeddedTexts, hidesWarnings);
     }
 
     private void TrimCache()

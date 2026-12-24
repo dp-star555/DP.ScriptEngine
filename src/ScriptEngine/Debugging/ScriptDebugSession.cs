@@ -7,7 +7,7 @@ using ScriptEngine.Compilation;
 namespace ScriptEngine.Debugging;
 
 /// <summary>
-/// 一次“打开脚本调试”对应的磁盘内容：每个脚本一个固定源码目录，每个进程一个调试模块目录。
+/// 断点调试用的磁盘内容：每个脚本一个固定源码目录，每个进程一个调试模块目录。
 /// 源码文件设为只读，因为它只是宿主脚本的副本，在 Visual Studio 里修改不会回到宿主。
 /// </summary>
 internal sealed class ScriptDebugSession
@@ -39,16 +39,6 @@ internal sealed class ScriptDebugSession
     public string GetSourcePath(string scriptId, string fileName) =>
         Path.Combine(GetSourceDirectory(scriptId), fileName.Replace('/', Path.DirectorySeparatorChar));
 
-    /// <summary>写出源码副本，内容相同的文件不重写。</summary>
-    public IReadOnlyList<string> WriteSources(string scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
-    {
-        lock (_gate)
-        {
-            _published.Remove(scriptId);
-            return WriteSourcesLocked(scriptId, files);
-        }
-    }
-
     /// <summary>
     /// 脚本换到新修订时写出源码和调试模块。写盘失败不影响执行：模块改从内存加载，源码仍嵌在 PDB 里，并返回一条警告。
     /// </summary>
@@ -65,7 +55,7 @@ internal sealed class ScriptDebugSession
             PublishedScript published;
             try
             {
-                WriteSourcesLocked(scriptId, files);
+                WriteSources(scriptId, files);
                 published = new PublishedScript(artifact.Revision, WriteModule(artifact), null);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -83,14 +73,14 @@ internal sealed class ScriptDebugSession
         }
     }
 
-    private IReadOnlyList<string> WriteSourcesLocked(string scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
+    /// <summary>写出源码副本，内容相同的文件不重写。</summary>
+    private void WriteSources(string scriptId, IReadOnlyList<RoslynScriptSourceFile> files)
     {
-        var paths = new string[files.Count];
-        for (var index = 0; index < files.Count; index++)
+        foreach (var file in files)
         {
-            var path = paths[index] = GetSourcePath(scriptId, files[index].FileName);
+            var path = GetSourcePath(scriptId, file.FileName);
             // 带 BOM 的 UTF-8 与编译时 SourceText 的校验和一致；不一致时 Visual Studio 会拒绝绑定断点。
-            var content = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(files[index].Source)).ToArray();
+            var content = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(file.Source)).ToArray();
             if (File.Exists(path))
             {
                 if (File.ReadAllBytes(path).SequenceEqual(content)) continue;
@@ -103,7 +93,6 @@ internal sealed class ScriptDebugSession
             File.WriteAllBytes(path, content);
             File.SetAttributes(path, FileAttributes.ReadOnly);
         }
-        return paths;
     }
 
     private string WriteModule(RoslynScriptCompilationArtifact artifact)
@@ -152,5 +141,13 @@ internal sealed class ScriptDebugSession
 /// <summary>一个脚本当前修订已写出的调试文件；写盘失败时没有模块路径并带一条警告。</summary>
 internal sealed record PublishedScript(string Revision, string? ModulePath, RoslynScriptDiagnostic? Warning);
 
-/// <summary>编译一份可调试产物所需的脚本身份。</summary>
-internal sealed record ScriptDebugTarget(ScriptDebugSession Session, string ScriptId);
+/// <summary>编译一份可调试产物所需的脚本身份和断点。</summary>
+internal sealed record ScriptDebugTarget(ScriptDebugSession Session, string ScriptId, IReadOnlyList<ScriptBreakpointLine> Breakpoints)
+{
+    /// <summary>一个文件里的断点。</summary>
+    public IReadOnlyList<ScriptBreakpointLine> GetLines(string fileName) =>
+        Breakpoints.Where(item => string.Equals(item.FileName, fileName, StringComparison.Ordinal)).ToArray();
+}
+
+/// <summary>断点在正在执行的源码里的位置。</summary>
+internal sealed record ScriptBreakpointLine(long Id, string FileName, int Line);

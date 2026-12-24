@@ -147,11 +147,12 @@ internal sealed class RoslynScriptLanguageService
                 .OrderBy(method => Math.Abs(method.Parameters.Length - (activeParameter + 1)))
                 .ThenBy(method => method.Parameters.Length)
                 .First();
+            var documentation = GetDocumentationXml(selected);
             var parameters = selected.Parameters
                 .Select(parameter => new RoslynScriptParameterInfo(
                     parameter.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
                     parameter.Name,
-                    GetDocumentation(parameter)))
+                    GetParameterDocumentation(documentation, parameter.Name)))
                 .ToArray();
             var overloads = methods
                 .Select(method => method.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat))
@@ -162,7 +163,8 @@ internal sealed class RoslynScriptLanguageService
                 parameters,
                 Math.Min(activeParameter, Math.Max(0, parameters.Length - 1)),
                 argumentList.SpanStart,
-                overloads);
+                overloads,
+                GetDocumentation(selected));
         }, cancellationToken);
 
     /// <summary>异步获取标识符、成员或类型的签名和 XML 文档摘要。</summary>
@@ -694,7 +696,13 @@ internal sealed class RoslynScriptLanguageService
         }
     }
 
-    private static string? GetDocumentation(ISymbol symbol)
+    private static string? GetDocumentation(ISymbol symbol) =>
+        GetDocumentationXml(symbol) is { } root ? Normalize(root.Descendants("summary").FirstOrDefault() ?? root) : null;
+
+    private static string? GetParameterDocumentation(XElement? root, string name) =>
+        root?.Descendants("param").FirstOrDefault(item => (string?)item.Attribute("name") == name) is { } parameter ? Normalize(parameter) : null;
+
+    private static XElement? GetDocumentationXml(ISymbol symbol)
     {
         var xml = symbol.GetDocumentationCommentXml(expandIncludes: true);
         if (string.IsNullOrWhiteSpace(xml)) return null;
@@ -708,18 +716,23 @@ internal sealed class RoslynScriptLanguageService
                 if (name is null) continue;
                 var signature = name.IndexOf('(');
                 if (signature > 0) name = name.Substring(0, signature);
-                reference.Value = name.Substring(name.LastIndexOfAny(new[] { '.', ':' }) + 1);
+                name = name.Substring(name.LastIndexOfAny(new[] { '.', ':' }) + 1);
+                // 泛型在注释标识里写成 List`1，只留名字。
+                var arity = name.IndexOf('`');
+                reference.Value = arity > 0 ? name.Substring(0, arity) : name;
             }
-            var summary = root.Descendants("summary").FirstOrDefault()?.Value
-                          ?? root.Value;
-            var normalized = string.Join(" ", summary
-                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-            return normalized.Length == 0 ? null : normalized;
+            return root;
         }
-        catch
+        catch (System.Xml.XmlException)
         {
             return null;
         }
+    }
+
+    private static string? Normalize(XElement element)
+    {
+        var text = string.Join(" ", element.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return text.Length == 0 ? null : text;
     }
 
     private static bool IsComment(SyntaxTrivia trivia) =>
