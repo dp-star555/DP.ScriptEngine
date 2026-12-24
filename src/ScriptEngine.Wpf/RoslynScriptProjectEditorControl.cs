@@ -19,7 +19,6 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     private const int NavigationHistoryCapacity = 64;
     private readonly TabControl _tabs = new() { Padding = new Thickness(0) };
     private readonly Grid _layout = new();
-    private readonly ScriptDebugBar _debugBar;
     private readonly DataGrid _references = new();
     private readonly Border _referencesPanel = new() { BorderThickness = new Thickness(0, 1, 0, 0) };
     private readonly TextBlock _referencesTitle = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
@@ -38,7 +37,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     private IRoslynScriptProjectEditingService? _projectEditingService;
     private IRoslynScriptCompletionProvider? _completionProvider;
     private IDisposable? _ownedWorkspaceService;
-    private Func<RoslynScriptDebugSource>? _debugSource;
+    private string? _scriptId;
     private RoslynScriptEnvironment _scriptEnvironment = new();
     private bool _ownsScriptService = true;
     private bool _loading;
@@ -52,11 +51,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     public RoslynScriptProjectEditorControl()
     {
         ConfigureLayout();
-        _debugBar = new ScriptDebugBar(StartDebuggingAsync);
-        _debugBar.ApplyPalette(ScriptEditorPalette.From(Background, Foreground));
         var root = new DockPanel();
-        DockPanel.SetDock(_debugBar, Dock.Top);
-        root.Children.Add(_debugBar);
         root.Children.Add(_layout);
         Content = root;
         _tabs.SelectionChanged += (_, e) =>
@@ -179,17 +174,14 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         }
     }
 
-    /// <summary>
-    /// 点“调试”时提供要调试的项目：执行时使用的标识和源码文件。设置后编辑器顶部显示“调试 / 结束调试”，为空时不显示。
-    /// 调试时打开与活动文件同名的源码文件。
-    /// </summary>
-    public Func<RoslynScriptDebugSource>? DebugSource
+    /// <summary>执行这个项目时使用的稳定标识；设置后每个文件左侧显示断点栏，为空时不能设置断点。</summary>
+    public string? ScriptId
     {
-        get => _debugSource;
+        get => _scriptId;
         set
         {
-            _debugSource = value;
-            _debugBar.Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
+            _scriptId = value;
+            foreach (var page in Pages) page.Editor.ScriptId = value;
         }
     }
 
@@ -266,6 +258,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         if (FindPage(normalized) is { } existing && !ReferenceEquals(existing, page))
             throw new ArgumentException($"Script file already exists: {normalized}", nameof(newFileName));
         page.FileName = normalized;
+        page.Editor.RenameBreakpointFile(normalized);
         page.MetadataModified = true;
         page.UpdateHeader();
         OnProjectChanged();
@@ -447,7 +440,6 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
             && e.Property != FontFamilyProperty && e.Property != FontSizeProperty) return;
         foreach (var page in Pages) CopyAppearance(page.Editor);
         var palette = ScriptEditorPalette.From(Background, Foreground);
-        _debugBar.ApplyPalette(palette);
         _referencesPanel.Background = palette.BackgroundBrush;
         _referencesPanel.BorderBrush = palette.PopupBorder;
         _references.Background = palette.BackgroundBrush;
@@ -504,9 +496,6 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         Grid.SetRow(_referencesPanel, 2);
         _layout.Children.Add(_referencesPanel);
     }
-
-    private Task StartDebuggingAsync() =>
-        _debugSource is { } source ? RoslynScriptDebugging.StartAsync(source(), ActiveFileName) : Task.CompletedTask;
 
     private void ShowReferencesPanel(IReadOnlyList<RoslynScriptReferenceLocation> locations)
     {
@@ -634,7 +623,9 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
             ScriptEnvironment = ScriptEnvironment,
             AutoCompletionEnabled = false,
             LiveDiagnosticsEnabled = false,
-            ScriptText = source
+            ScriptText = source,
+            BreakpointFileName = fileName,
+            ScriptId = _scriptId
         };
         CopyAppearance(editor);
         editor.ResetHistory();

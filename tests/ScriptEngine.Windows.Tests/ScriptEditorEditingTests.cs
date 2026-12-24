@@ -1,6 +1,8 @@
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Editing;
 using ScriptEngine.Wpf;
 using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
 
@@ -179,6 +181,67 @@ public sealed class ScriptEditorEditingTests
         expected.SetSyntax(service.GetSyntacticHighlightSpans(editor.ScriptText), editor.TextLength);
         Assert.Equal(expected.Syntax, editor.Colorizer.Syntax);
     });
+
+    [Fact]
+    public void Comment_AddsRemovesAndUndoesAsOneStep() => Run(editor =>
+    {
+        const string code = "class A\n{\n    if (a)\n    {\n\n        b();\n    }\n}";
+        const string commented = "class A\n{\n    // if (a)\n    // {\n\n    //     b();\n    // }\n}";
+        editor.ScriptText = code;
+        editor.ResetHistory();
+        editor.Select(code.IndexOf("if", StringComparison.Ordinal), code.LastIndexOf('}') - code.IndexOf("if", StringComparison.Ordinal));
+
+        editor.CommentLines();
+        Assert.Equal(commented, editor.ScriptText);
+        editor.Undo();
+        Assert.Equal(code, editor.ScriptText);
+        editor.Redo();
+        editor.Select(0, editor.TextLength);
+        editor.UncommentLines();
+        Assert.Equal(code, editor.ScriptText);
+
+        // 没有选中时只处理光标所在的行；没有空格的注释也能去掉。
+        editor.ScriptText = "a();\n//b();";
+        editor.CaretOffset = 0;
+        editor.ToggleLineComment();
+        Assert.Equal("// a();\n//b();", editor.ScriptText);
+        editor.Select(0, editor.TextLength);
+        editor.ToggleLineComment();
+        Assert.Equal("a();\nb();", editor.ScriptText);
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public void ThirdSlash_InsertsDocumentationAndEnterContinuesIt() => Run(editor =>
+    {
+        editor.ScriptText = "class A\n{\n    \n    int Add(int x)\n    {\n        return x;\n    }\n}";
+        editor.CaretOffset = editor.ScriptText.IndexOf("    \n", StringComparison.Ordinal) + 4;
+        Type(editor, "///");
+        Assert.Equal("class A\n{\n    /// <summary>\n    /// \n    /// </summary>\n    /// <param name=\"x\"></param>\n    /// <returns></returns>\n    int Add(int x)\n    {\n        return x;\n    }\n}", editor.ScriptText);
+
+        Type(editor, "加法");
+        Type(editor, "\n");
+        Type(editor, "第二行");
+        Assert.Contains("    /// 加法\n    /// 第二行\n    /// </summary>", editor.ScriptText);
+
+        // 行尾的三个斜杠、不在声明上方的三个斜杠都不补全。
+        editor.ScriptText = "class A\n{\n    void B()\n    {\n        \n        var c = 1;\n    }\n}";
+        editor.CaretOffset = editor.ScriptText.IndexOf("        \n", StringComparison.Ordinal) + 8;
+        Type(editor, "///");
+        Assert.Contains("        ///\n        var c", editor.ScriptText);
+        return Task.CompletedTask;
+    });
+
+    private static void Type(RoslynScriptEditorControl editor, string text)
+    {
+        var area = FindTextArea(editor)!;
+        foreach (var character in text) area.PerformTextInput(character.ToString());
+    }
+
+    private static TextArea? FindTextArea(DependencyObject root) =>
+        root as TextArea ?? Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(root))
+            .Select(index => FindTextArea(VisualTreeHelper.GetChild(root, index)))
+            .FirstOrDefault(area => area is not null);
 
     private static void Run(Func<RoslynScriptEditorControl, Task> test)
     {

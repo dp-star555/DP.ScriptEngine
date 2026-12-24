@@ -10,24 +10,23 @@ C# 脚本引擎：编译、执行、代码补全和编辑器控件，支持在 V
 
 ## 调试脚本
 
-WPF 编辑器控件设置 `DebugSource` 后，顶部会出现“调试 / 结束调试”：
+WPF 编辑器控件设置 `ScriptId` 后，行号左侧出现断点栏，单击或按 F9 设置断点：
 
 ```csharp
-editor.DebugSource = () => new RoslynScriptDebugSource(scriptId, source);  // 执行时使用的标识和完整源码
+editor.ScriptId = scriptId;  // 执行时使用的标识
 ```
 
-不用编辑器控件时直接调用：
+脚本运行到断点时停在调试器里：已经在 Visual Studio 里调试的程序直接停下，否则系统弹出窗口选择 Visual Studio。没有断点的脚本不受影响。
+
+不用编辑器控件时直接设置：
 
 ```csharp
-await RoslynScriptDebugging.StartAsync(new RoslynScriptDebugSource(scriptId, source));  // 附加调试器并打开源码文件
-RoslynScriptDebugging.Disable();                                                        // 停止输出调试源码
+RoslynScriptDebugging.SetBreakpoints(scriptId, new[] { new RoslynScriptBreakpoint("Program.cs", line, lineText) });
 ```
 
-调试开关对进程内所有脚本生效，打开后脚本下一次执行改用带源码文件的模块。
+断点只保存在内存里。宿主给脚本计超时时，用 `RoslynScriptDebugging.HasBreakpoints(scriptId)` 判断是否暂停计时。调试器里打开的源码是只读副本，脚本仍在宿主的编辑器里修改。
 
-宿主给脚本计超时时，用 `RoslynScriptDebugging.IsDebugging` 判断是否暂停计时。源码文件是只读副本，脚本仍在宿主的编辑器里修改。
-
-试用：用 Visual Studio 打开 `DP.ScriptEngine.sln`，启动 `samples/ScriptEngine.Wpf.Demo`，点“调试”后在打开的源码里下断点，再点“运行”。
+试用：用 Visual Studio 打开 `DP.ScriptEngine.sln`，启动 `samples/ScriptEngine.Wpf.Demo`，设置断点后点“运行”。
 
 ## 脚本运行出错
 

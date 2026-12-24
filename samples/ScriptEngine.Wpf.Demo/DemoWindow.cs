@@ -9,7 +9,7 @@ using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
 
 namespace ScriptEngine.Wpf.Demo;
 
-/// <summary>脚本编辑器控件的示例宿主：左边选案例，写脚本、点“调试”下断点、点“运行”命中断点。</summary>
+/// <summary>脚本编辑器控件的示例宿主：左边选案例，点行号左侧下断点，点“运行”后在断点处打开调试器。</summary>
 internal sealed class DemoWindow : Window
 {
     private readonly RoslynScriptService _service = new(new RoslynScriptServiceOptions { LoopStopDelay = TimeSpan.FromSeconds(2) });
@@ -30,9 +30,15 @@ internal sealed class DemoWindow : Window
         Height = 760;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         _editor.ScriptService = _service;
-        _editor.DebugSource = () => new RoslynScriptDebugSource(_case.Title, _editor.ScriptText);
         _run.Click += async (_, _) => await RunAsync();
-        _stop.Click += (_, _) => _cancellation?.Cancel();
+        _stop.Click += (_, _) =>
+        {
+            _cancellation?.Cancel();
+            _stop.IsEnabled = false;
+            Report("正在停止…\n");
+        };
+        var comment = new Button { Content = "注释", Padding = new Thickness(16, 4, 16, 4), Margin = new Thickness(8, 0, 0, 0), Focusable = false, ToolTip = "注释或取消注释选中的行（Ctrl+/，或 Ctrl+K 再按 Ctrl+C / Ctrl+U）" };
+        comment.Click += (_, _) => _editor.ToggleLineComment();
         _cases.SelectionChanged += (_, _) => Open((DemoCase)_cases.SelectedItem);
         PreviewKeyDown += async (_, e) =>
         {
@@ -44,6 +50,7 @@ internal sealed class DemoWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
         buttons.Children.Add(_run);
         buttons.Children.Add(_stop);
+        buttons.Children.Add(comment);
         var layout = new DockPanel { Margin = new Thickness(12) };
         DockPanel.SetDock(_cases, Dock.Left);
         DockPanel.SetDock(buttons, Dock.Top);
@@ -75,6 +82,7 @@ internal sealed class DemoWindow : Window
             Output = new OutputWriter(_output)
         };
         _editor.ScriptText = next.Source;
+        _editor.ScriptId = next.Title;
         _editor.ResetHistory();
         _output.Clear();
     }

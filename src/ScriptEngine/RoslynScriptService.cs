@@ -527,6 +527,12 @@ public sealed class RoslynScriptService : IDisposable
         return root.WithUsings(SyntaxFactory.List(directives)).ToFullString();
     }
 
+    /// <summary>点某一行下断点时实际停下的行：空行、花括号等处移到后面第一条语句；这里没有可停的语句时返回 null。</summary>
+    /// <param name="source">单个文件的源码。</param>
+    /// <param name="line">从 1 开始的行号。</param>
+    public static int? GetBreakpointLine(string source, int line) =>
+        DebugInstrumentedSource.GetBreakpointLine(CSharpSyntaxTree.ParseText(source ?? string.Empty, RoslynCompilationFactory.ParseOptions), line);
+
     /// <summary>计算当前补全单词的起始字符位置。</summary>
     public static int GetCompletionStart(string source, int caretIndex)
     {
@@ -581,9 +587,7 @@ public sealed class RoslynScriptService : IDisposable
     {
         ThrowIfDisposed();
         environment ??= _defaultEnvironment;
-        var debug = RoslynScriptDebugging.Session is { } session
-            ? new ScriptDebugTarget(session, scriptId ?? "anonymous-" + ComputeSourceHash(files))
-            : null;
+        var debug = RoslynScriptDebugging.GetTarget(scriptId, files);
         var compilation = await CompileFilesAsync(files, environment, debug, cancellationToken).ConfigureAwait(false);
         if (!compilation.Success || compilation.Artifact is null)
             return new RoslynScriptExecutionResult(null, compilation.Diagnostics, compilation.Revision);
@@ -606,6 +610,8 @@ public sealed class RoslynScriptService : IDisposable
         {
             var value = await program.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
             if (scriptId is not null) _runtimeRegistry.SetLastError(scriptId, null);
+            if (debug is not null && RoslynScriptDebugging.GetSuspendedWarning(debug) is { } suspended)
+                diagnostics = diagnostics.Append(suspended).ToArray();
             return new RoslynScriptExecutionResult(value, diagnostics, compilation.Revision);
         }
         catch (Exception exception) when (exception is not OperationCanceledException or ScriptLoopStoppedException

@@ -123,6 +123,40 @@ public sealed class TestProgram : ICSharpProgram
     }
 
     [Fact]
+    public async Task Documentation_CoversTheScriptItself()
+    {
+        const string source = "class Demo { /// <summary>按功率出光。</summary>\n/// <param name=\"power\">功率，单位 W。</param>\nvoid Fire(int power) { } void Run() { Fire(1); } }";
+        using var service = new RoslynScriptService();
+
+        var help = await service.GetSignatureHelpAsync(source, source.IndexOf("Fire(1", StringComparison.Ordinal) + 5);
+        var info = await service.GetQuickInfoAsync(source, source.IndexOf("Fire(1", StringComparison.Ordinal) + 1);
+
+        Assert.Equal("按功率出光。", help!.Documentation);
+        Assert.Equal("功率，单位 W。", Assert.Single(help.Parameters).Documentation);
+        Assert.Contains("按功率出光。", info!.Documentation, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("string.IsNullOrEmpty(\"\")", "IsNullOrEmpty")]
+    [InlineData("System.Math.Max(1, 2)", "Max")]
+    [InlineData("new System.Collections.Generic.List<int>().Add(1)", "Add")]
+    [InlineData("System.IO.File.ReadAllText(\"a\")", "ReadAllText")]
+    [InlineData("System.Threading.Tasks.Task.Delay(1)", "Delay")]
+    public async Task Documentation_CoversTheFramework(string expression, string member)
+    {
+        // 注释来自开发工具带的引用包；只装运行时的电脑上没有。
+        var framework = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        var installed = Directory.Exists(Path.Combine(framework, "..", "..", "..", "packs", "Microsoft.NETCore.App.Ref"));
+        var source = $"class Demo {{ void Run() {{ _ = 0; {expression}; }} }}";
+        using var service = new RoslynScriptService();
+
+        var info = await service.GetQuickInfoAsync(source, source.IndexOf(member, StringComparison.Ordinal) + 1);
+
+        Assert.NotNull(info);
+        if (installed) Assert.False(string.IsNullOrWhiteSpace(info!.Documentation), info.ToString());
+    }
+
+    [Fact]
     public async Task QuickInfo_ReturnsSymbolSignature()
     {
         const string source = "class Demo { DateTime Value { get; } }";

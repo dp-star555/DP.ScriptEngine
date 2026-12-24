@@ -24,7 +24,6 @@ internal static class Program
         try
         {
             var request = ReadRequest(requestDirectory);
-            ApplyDebugging(request.DebugDirectory);
             using var output = new BoundedTextWriter(request.MaximumOutputCharacters);
             var environment = new RoslynScriptEnvironment
             {
@@ -133,19 +132,6 @@ internal static class Program
         return 0;
     }
 
-    /// <summary>跟随宿主的脚本调试开关；脚本在本进程执行，调试器要附加到 Worker，每次打开只询问一次。</summary>
-    private static void ApplyDebugging(string? directory)
-    {
-        if (directory is null)
-        {
-            RoslynScriptDebugging.Disable();
-            return;
-        }
-        var opening = !RoslynScriptDebugging.IsEnabled;
-        RoslynScriptDebugging.Enable(directory);
-        if (opening) RoslynScriptDebugging.AttachDebugger();
-    }
-
     private static WorkerRequest ReadRequest(string directory)
     {
         var imports = new List<string>();
@@ -156,7 +142,6 @@ internal static class Program
         var maximumOutputCharacters = 256 * 1024;
         var resolveDependencies = true;
         var validateArchitecture = true;
-        string? debugDirectory = null;
         foreach (var line in File.ReadAllLines(Path.Combine(directory, "request.txt"), Encoding.UTF8))
         {
             var separator = line.IndexOf('|');
@@ -173,7 +158,6 @@ internal static class Program
                 case "S": deniedSymbols.Add(Decode(value)); break;
                 case "D": resolveDependencies = value == "1"; break;
                 case "A": validateArchitecture = value == "1"; break;
-                case "B": debugDirectory = Decode(value); break;
             }
         }
         var sourceDirectory = Path.Combine(directory, "sources");
@@ -202,8 +186,7 @@ internal static class Program
             deniedSymbols,
             maximumOutputCharacters,
             resolveDependencies,
-            validateArchitecture,
-            debugDirectory);
+            validateArchitecture);
     }
 
     private static void WriteResponse(
@@ -262,8 +245,7 @@ internal static class Program
         IReadOnlyList<string> DeniedSymbols,
         int MaximumOutputCharacters,
         bool ResolveReferenceDependencies,
-        bool ValidateReferenceArchitecture,
-        string? DebugDirectory);
+        bool ValidateReferenceArchitecture);
 
     private sealed class BoundedTextWriter : StringWriter
     {

@@ -191,7 +191,7 @@ public sealed class RoslynScriptWorkerPool : IDisposable
             try
             {
                 if (!_process.Start()) throw new InvalidOperationException("无法启动常驻脚本 Worker。");
-                _processJob = WindowsProcessJob.TryAssign(_process, RoslynScriptWorkerClient.ApplyDebugging(options));
+                _processJob = WindowsProcessJob.TryAssign(_process, options);
                 _ = _process.StandardOutput.ReadToEndAsync();
                 _ = _process.StandardError.ReadToEndAsync();
                 _initializationTask = InitializePipeAsync();
@@ -373,7 +373,6 @@ public sealed class RoslynScriptWorkerPool : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (_disposed) throw new ObjectDisposedException(nameof(PooledWorker));
             if (_process.HasExited) throw new WorkerProtocolException("常驻脚本 Worker 意外退出。");
-            if (RoslynScriptDebugging.IsEnabled) return;
             if (stopwatch.Elapsed >= _budget)
                 throw new WorkerTimeoutException(_budget == _options.Timeout ? "脚本执行超过硬超时。" : "脚本 Worker 启动超时。");
             if (_options.MaximumWorkingSetBytes <= 0) return;
