@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Folding;
 using ICSharpCode.AvalonEdit.Rendering;
 using DiagnosticSeverity = Microsoft.CodeAnalysis.DiagnosticSeverity;
 
@@ -308,6 +310,9 @@ internal sealed class ScriptDiagnosticRenderer : IBackgroundRenderer
         _segments.FindSegmentsContaining(offset).Where(segment => segment.Length > 0)
             .OrderByDescending(segment => segment.Diagnostic.Severity).FirstOrDefault() is { } found ? Relocate(found) : null;
 
+    /// <summary>对应文字还在的诊断数量。</summary>
+    public int Count => _segments.Count(segment => segment.Length > 0);
+
     /// <summary>全部诊断在当前文档里的位置，按先后排列；对应文字已删掉的不算。</summary>
     public IReadOnlyList<RoslynScriptDiagnostic> Current() =>
         _segments.Where(segment => segment.Length > 0).Select(Relocate).ToArray();
@@ -454,52 +459,96 @@ internal sealed class ScriptBraceRenderer : IBackgroundRenderer
     }
 }
 
-/// <summary>编辑器右侧的诊断概览条：按行比例标出错误和警告，点击跳到最近的一处。</summary>
+/// <summary>
+/// 编辑器右侧的诊断概览条，点击跳到最近的一处。内容不用滚动时标记与出错的那一行对齐；
+/// 需要滚动时按整篇内容的比例标在滚动条旁边，滑块经过标记时那一行就在画面里。
+/// </summary>
 internal sealed class ScriptDiagnosticOverviewBar : FrameworkElement
 {
+    private const double MarkHeight = 3;
+    private readonly TextView _view;
     private IReadOnlyList<RoslynScriptDiagnostic> _diagnostics = Array.Empty<RoslynScriptDiagnostic>();
-    private int _lineCount = 1;
+    private (double Top, double Scale) _placement;
 
-    public ScriptDiagnosticOverviewBar()
+    public ScriptDiagnosticOverviewBar(TextView view)
     {
+        _view = view;
         Width = 12;
         Cursor = Cursors.Hand;
         ToolTipService.SetInitialShowDelay(this, 200);
+        // 折叠、缩放、改变大小或出现滚动条都会改变标记的位置，这些都要等布局完成后才知道。
+        LayoutUpdated += (_, _) =>
+        {
+            if (_diagnostics.Count > 0 && GetPlacement() != _placement) InvalidateVisual();
+        };
     }
 
     public ScriptEditorPalette Palette { get; set; } = ScriptEditorPalette.From(null, null);
 
-    /// <summary>点击某处标记时发生，参数为从零开始的行号。</summary>
-    public event EventHandler<int>? LineRequested;
+    /// <summary>正在标出的诊断数量。</summary>
+    public int Count => _diagnostics.Count;
 
-    public void SetDiagnostics(IReadOnlyList<RoslynScriptDiagnostic> diagnostics, int lineCount)
+    /// <summary>点击某处时发生，参数是离它最近的一处诊断。</summary>
+    public event EventHandler<RoslynScriptDiagnostic>? DiagnosticRequested;
+
+    public void SetDiagnostics(IReadOnlyList<RoslynScriptDiagnostic> diagnostics)
     {
         _diagnostics = diagnostics;
-        _lineCount = Math.Max(1, lineCount);
         var errors = diagnostics.Count(item => item.Severity == DiagnosticSeverity.Error);
         var warnings = diagnostics.Count - errors;
         ToolTip = diagnostics.Count == 0 ? "没有错误或警告" : string.Format(CultureInfo.CurrentCulture, "{0} 个错误，{1} 个警告", errors, warnings);
         InvalidateVisual();
     }
 
+    /// <summary>标记中心在概览条里的高度。</summary>
+    internal double GetMarkCenter(RoslynScriptDiagnostic diagnostic)
+    {
+        var (top, scale) = GetPlacement();
+        var line = Math.Max(1, Math.Min(_view.Document.LineCount, diagnostic.Line));
+        // 出错的行折叠起来时，标在还看得见的那一行上。
+        if (_view.GetService(typeof(FoldingManager)) is FoldingManager folding)
+            foreach (var section in folding.GetFoldingsContaining(_view.Document.GetLineByNumber(line).Offset))
+                if (section.IsFolded) line = Math.Min(line, _view.Document.GetLineByOffset(section.StartOffset).LineNumber);
+        var center = top + (_view.GetVisualTopByDocumentLine(line) + _view.DefaultLineHeight / 2) * scale;
+        return Math.Max(MarkHeight / 2, Math.Min(ActualHeight - MarkHeight / 2, center));
+    }
+
     protected override void OnRender(DrawingContext drawingContext)
     {
         drawingContext.DrawRectangle(Palette.BackgroundBrush, null, new Rect(RenderSize));
-        var height = Math.Max(1, ActualHeight - 4);
+        _placement = GetPlacement();
+        if (_view.Document is null || ActualHeight < MarkHeight) return;
         foreach (var diagnostic in _diagnostics.OrderBy(item => item.Severity))
-        {
-            var y = 2 + height * Math.Max(0, diagnostic.Line - 1) / _lineCount;
-            drawingContext.DrawRectangle(Palette.Severity(diagnostic.Severity), null, new Rect(2, Math.Min(y, ActualHeight - 3), Math.Max(2, ActualWidth - 4), 3));
-        }
+            drawingContext.DrawRectangle(
+                Palette.Severity(diagnostic.Severity),
+                null,
+                new Rect(2, GetMarkCenter(diagnostic) - MarkHeight / 2, Math.Max(2, ActualWidth - 4), MarkHeight));
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
         if (_diagnostics.Count == 0) return;
-        var line = (int)(e.GetPosition(this).Y / Math.Max(1, ActualHeight) * _lineCount);
-        var nearest = _diagnostics.OrderBy(item => Math.Abs(item.Line - 1 - line)).First();
-        LineRequested?.Invoke(this, Math.Max(0, nearest.Line - 1));
+        RequestNearest(e.GetPosition(this).Y);
         e.Handled = true;
     }
+
+    internal void RequestNearest(double y) =>
+        DiagnosticRequested?.Invoke(this, _diagnostics.OrderBy(item => Math.Abs(GetMarkCenter(item) - y)).First());
+
+    /// <summary>内容顶端在概览条里的高度，以及内容高度到概览条的比例。</summary>
+    private (double Top, double Scale) GetPlacement()
+    {
+        if (!IsVisible || !_view.IsVisible) return (0, 1);
+        if (((IScrollInfo)_view).ScrollOwner is { ComputedVerticalScrollBarVisibility: Visibility.Visible, ExtentHeight: > 0 } owner && owner.ExtentHeight > owner.ViewportHeight)
+        {
+            // 滑块只在滚动条两端箭头之间移动；宿主的样式里没有标准滚动条时按可见区域算。
+            var track = (owner.Template?.FindName("PART_VerticalScrollBar", owner) as ScrollBar)?.Track;
+            var area = track is { ActualHeight: > 0 } ? (FrameworkElement)track : _view;
+            return (TopOf(area), area.ActualHeight / owner.ExtentHeight);
+        }
+        return (TopOf(_view) - _view.VerticalOffset, 1);
+    }
+
+    private double TopOf(Visual element) => element.TransformToVisual(this).Transform(default).Y;
 }
