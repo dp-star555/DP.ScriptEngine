@@ -26,7 +26,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
 {
     private const double DefaultFontSize = 14;
     private readonly TextEditor _editor = new();
-    private readonly ScriptDiagnosticOverviewBar _overview = new();
+    private readonly ScriptDiagnosticOverviewBar _overview;
     private readonly ScriptBreakpointMargin _breakpoints;
     private readonly LineNumberMargin? _lineNumbers;
     private readonly ScriptHighlightColorizer _colorizer = new();
@@ -95,6 +95,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _editor.TextArea.TextView.LineTransformers.Add(_colorizer);
         _colorizer.Attach(_editor.Document);
         _diagnosticRenderer = new ScriptDiagnosticRenderer(_editor.Document);
+        _overview = new ScriptDiagnosticOverviewBar(_editor.TextArea.TextView);
         _occurrences = new ScriptMarkRenderer(_editor.Document, palette => palette.Occurrence);
         _matches = new ScriptMarkRenderer(_editor.Document, palette => palette.Match);
         _editor.TextArea.TextView.BackgroundRenderers.Add(_occurrences);
@@ -129,7 +130,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         layout.Children.Add(code);
         Content = layout;
 
-        _overview.LineRequested += (_, line) => NavigateToLine(line);
+        _overview.DiagnosticRequested += (_, diagnostic) => NavigateToDiagnostic(diagnostic);
         _statusBar.DiagnosticRequested += (_, diagnostic) => NavigateToDiagnostic(diagnostic);
         _completion.ItemAccepted += (_, item) => CommitCompletion(item);
         _highlightTimer.Tick += async (_, _) =>
@@ -899,7 +900,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     {
         var located = _diagnosticRenderer.Current();
         _diagnosedLineCount = _editor.Document.LineCount;
-        _overview.SetDiagnostics(located, _diagnosedLineCount);
+        _overview.SetDiagnostics(located);
         _statusBar.SetDiagnostics(_generalDiagnostics.Concat(located).ToArray());
     }
 
@@ -1045,7 +1046,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _diagnosticTimer.Stop();
         _diagnosticCancellation?.Cancel();
         if (_runtimeErrorTouched) SetDiagnostics(_generalDiagnostics.Concat(_diagnosticRenderer.Current().Where(item => item.Origin != RoslynScriptDiagnosticOrigin.Runtime)));
-        else if (_diagnosedLineCount != _editor.Document.LineCount) UpdateDiagnosticViews();
+        else if (_diagnosedLineCount != _editor.Document.LineCount || _overview.Count != _diagnosticRenderer.Count) UpdateDiagnosticViews();
         ScheduleSyntacticHighlighting();
         ScheduleHighlight();
         ScheduleDiagnostics();
