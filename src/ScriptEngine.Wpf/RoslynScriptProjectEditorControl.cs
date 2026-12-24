@@ -18,6 +18,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     private const int ProjectHistoryCapacity = 32;
     private const int NavigationHistoryCapacity = 64;
     private readonly TabControl _tabs = new() { Padding = new Thickness(0) };
+    private readonly ScriptToolbar _toolbar;
     private readonly Grid _layout = new();
     private readonly DataGrid _references = new();
     private readonly Border _referencesPanel = new() { BorderThickness = new Thickness(0, 1, 0, 0) };
@@ -51,7 +52,11 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
     public RoslynScriptProjectEditorControl()
     {
         ConfigureLayout();
+        _toolbar = new ScriptToolbar(() => ActivePage?.Editor, EditReferences);
+        _toolbar.ApplyPalette(ScriptEditorPalette.From(Background, Foreground));
+        DockPanel.SetDock(_toolbar, Dock.Top);
         var root = new DockPanel();
+        root.Children.Add(_toolbar);
         root.Children.Add(_layout);
         Content = root;
         _tabs.SelectionChanged += (_, e) =>
@@ -59,6 +64,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
             if (!ReferenceEquals(e.OriginalSource, _tabs)) return;
             _completionTimer.Stop();
             _completionCancellation?.Cancel();
+            _toolbar.Refresh();
             ActiveFileChanged?.Invoke(this, EventArgs.Empty);
         };
         _completionTimer.Tick += (_, _) =>
@@ -89,6 +95,37 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
 
     /// <summary>查找引用完成时发生；设置 Handled 后不显示内置结果面板。</summary>
     public event EventHandler<ScriptReferencesFoundEventArgs>? ReferencesFound;
+
+    /// <summary>用户在工具栏里改了 DLL 引用后发生；新的引用已经在 <see cref="ScriptEnvironment"/> 里，由宿主保存。</summary>
+    public event EventHandler? ReferencePathsChanged;
+
+    /// <summary>是否显示顶部工具栏，默认显示；命令作用于当前文件。</summary>
+    public bool ShowToolbar
+    {
+        get => _toolbar.Visibility == Visibility.Visible;
+        set => _toolbar.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>工具栏最左边的宿主内容，例如编译、运行、停止；用 <see cref="ScriptToolbarButton"/> 时外观与自带的按钮一致。</summary>
+    public object? ToolbarStart
+    {
+        get => _toolbar.Start;
+        set => _toolbar.Start = value;
+    }
+
+    /// <summary>工具栏最右边的宿主内容，例如编译状态。</summary>
+    public object? ToolbarEnd
+    {
+        get => _toolbar.End;
+        set => _toolbar.End = value;
+    }
+
+    /// <summary>工具栏是否显示“DLL 引用”，默认不显示；打开后由宿主在 <see cref="ReferencePathsChanged"/> 里保存。</summary>
+    public bool CanEditReferences
+    {
+        get => _toolbar.ShowReferences;
+        set => _toolbar.ShowReferences = value;
+    }
 
     /// <summary>项目全部源码文件的快照；设置时清空项目历史和导航历史。</summary>
     public RoslynScriptProject Project
@@ -440,6 +477,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
             && e.Property != FontFamilyProperty && e.Property != FontSizeProperty) return;
         foreach (var page in Pages) CopyAppearance(page.Editor);
         var palette = ScriptEditorPalette.From(Background, Foreground);
+        _toolbar.ApplyPalette(palette);
         _referencesPanel.Background = palette.BackgroundBrush;
         _referencesPanel.BorderBrush = palette.PopupBorder;
         _references.Background = palette.BackgroundBrush;
@@ -623,6 +661,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
             ScriptEnvironment = ScriptEnvironment,
             AutoCompletionEnabled = false,
             LiveDiagnosticsEnabled = false,
+            ShowToolbar = false,
             ScriptText = source,
             BreakpointFileName = fileName,
             ScriptId = _scriptId
@@ -632,6 +671,7 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         var page = new FilePage(fileName, editor, metadataModified: !markSaved, this);
         editor.TextChanged += (_, _) => OnProjectChanged();
         editor.ModifiedChanged += (_, _) => page.UpdateHeader();
+        editor.UndoStateChanged += (_, _) => _toolbar.Refresh();
         editor.CharacterEntered += (_, character) => ScheduleCompletion(character);
         editor.CompletionRequested += (_, _) => _ = ShowProjectCompletionsAsync();
         editor.DefinitionRequested += (_, e) => _ = NavigateDefinitionAsync(page.FileName, e.Position);
@@ -640,6 +680,13 @@ public sealed class RoslynScriptProjectEditorControl : UserControl, IDisposable
         editor.CodeFixRequested += (_, e) => _ = ShowCodeFixesAsync(page.FileName, e.Position);
         editor.PreviewKeyDown += (_, e) => HandleProjectKey(e);
         return page;
+    }
+
+    private void EditReferences()
+    {
+        if (ScriptEditorDialogs.EditReferences(this, ScriptEnvironment.ReferencePaths) is not { } paths) return;
+        ScriptEnvironment = ScriptEnvironment.WithReferencePaths(paths);
+        ReferencePathsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void CopyAppearance(RoslynScriptEditorControl editor)

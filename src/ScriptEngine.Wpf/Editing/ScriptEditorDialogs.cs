@@ -79,6 +79,14 @@ internal static class ScriptEditorDialogs
             ? MessageBox.Show(window, message, title, buttons, image)
             : MessageBox.Show(message, title, buttons, image);
 
+    /// <summary>管理 DLL 引用；没有所属窗口、取消或没有变化时返回 null。</summary>
+    public static IReadOnlyList<string>? EditReferences(DependencyObject? owner, IReadOnlyList<string> paths)
+    {
+        if (OwnerOf(owner) is not { } ownerWindow) return null;
+        var window = new RoslynScriptReferenceManagerWindow(ownerWindow, paths);
+        return window.ShowDialog() == true && !window.ReferencePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase) ? window.ReferencePaths : null;
+    }
+
     /// <summary>输入新符号名；取消返回 null。</summary>
     public static string? RequestNewName(DependencyObject? owner, string currentName)
     {

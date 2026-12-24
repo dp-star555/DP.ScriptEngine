@@ -6,6 +6,8 @@ namespace ScriptEngine;
 /// <summary>独立脚本服务使用的编译和设计期环境，不依赖工作流节点或具体 UI。</summary>
 public sealed class RoslynScriptEnvironment
 {
+    private IReadOnlyList<string> _referencePaths = Array.Empty<string>();
+
     /// <summary>脚本默认导入的常用命名空间。</summary>
     public static IReadOnlyList<string> StandardImports { get; } = new[]
     {
@@ -22,7 +24,11 @@ public sealed class RoslynScriptEnvironment
     public IReadOnlyList<Assembly> References { get; init; } = Array.Empty<Assembly>();
 
     /// <summary>需要参与编译和运行时解析的显式 DLL 路径；相对路径以程序所在目录为准。</summary>
-    public IReadOnlyList<string> ReferencePaths { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> ReferencePaths
+    {
+        get => _referencePaths;
+        init => _referencePaths = value;
+    }
 
     /// <summary>是否递归发现显式 DLL 同目录中的私有托管依赖，默认为 true。</summary>
     public bool ResolveReferenceDependencies { get; init; } = true;
@@ -41,6 +47,14 @@ public sealed class RoslynScriptEnvironment
 
     /// <summary>编辑器额外展示的宿主上下文补全项。</summary>
     public IReadOnlyList<RoslynScriptContextItem> ContextItems { get; init; } = Array.Empty<RoslynScriptContextItem>();
+
+    /// <summary>换一组 DLL 引用，其他设置不变。</summary>
+    public RoslynScriptEnvironment WithReferencePaths(IReadOnlyList<string> referencePaths)
+    {
+        var copy = (RoslynScriptEnvironment)MemberwiseClone();
+        copy._referencePaths = referencePaths ?? throw new ArgumentNullException(nameof(referencePaths));
+        return copy;
+    }
 }
 
 /// <summary>

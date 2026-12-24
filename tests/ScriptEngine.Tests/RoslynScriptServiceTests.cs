@@ -688,6 +688,20 @@ public sealed class InstanceProgram : ICSharpProgram
     }
 
     [Fact]
+    public void WithReferencePaths_KeepsEverythingElse()
+    {
+        var environment = new RoslynScriptEnvironment { Imports = new[] { "System" }, ReferencePaths = new[] { "a.dll" }, Output = TextWriter.Null, ValidateReferenceArchitecture = false };
+
+        var changed = environment.WithReferencePaths(new[] { "b.dll" });
+
+        Assert.Equal(new[] { "b.dll" }, changed.ReferencePaths);
+        Assert.Equal(new[] { "a.dll" }, environment.ReferencePaths);
+        Assert.Same(environment.Imports, changed.Imports);
+        Assert.Same(environment.Output, changed.Output);
+        Assert.False(changed.ValidateReferenceArchitecture);
+    }
+
+    [Fact]
     public async Task RemoveProgram_ClearsLoadedStaticState()
     {
         using var service = new RoslynScriptService();
