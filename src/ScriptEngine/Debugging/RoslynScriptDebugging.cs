@@ -23,8 +23,8 @@ public static class RoslynScriptDebugging
     /// <summary>某个脚本的断点变化后发生，参数是脚本标识；在修改断点的线程或脚本线程上触发。</summary>
     public static event EventHandler<string>? BreakpointsChanged;
 
-    /// <summary>脚本是否有断点。停在断点时时间照常流逝，宿主应据此不给脚本计超时。</summary>
-    public static bool HasBreakpoints(string scriptId) => GetBreakpoints(scriptId).Count > 0;
+    /// <summary>脚本是否有会停下的断点，停用的不算。停在断点时时间照常流逝，宿主应据此不给脚本计超时。</summary>
+    public static bool HasBreakpoints(string scriptId) => GetBreakpoints(scriptId).Any(breakpoint => !IsSuspended(breakpoint));
 
     /// <summary>脚本的全部断点。</summary>
     public static IReadOnlyList<RoslynScriptBreakpoint> GetBreakpoints(string scriptId)

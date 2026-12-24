@@ -104,6 +104,7 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
         Assert.Equal(expected, result.ReturnValue);
         Assert.Contains(result.Diagnostics, item => item.Id == "SE1003");
         Assert.True(RoslynScriptDebugging.IsSuspended(Assert.Single(RoslynScriptDebugging.GetBreakpoints("reach"))));
+        Assert.False(RoslynScriptDebugging.HasBreakpoints("reach"));
     }
 
     [Theory]
