@@ -182,14 +182,37 @@ public sealed class ScriptBreakpointMarginTests
     public void ClosedEditor_IsNotKeptAliveByTheStaticEvent() => RunInSta(() =>
     {
         var editors = Enumerable.Range(0, 5).Select(_ => OpenAndClose()).ToArray();
-        for (var attempt = 0; attempt < 10 && editors.Any(item => item.IsAlive); attempt++)
+        // 正在进行的后台分析结束后才能回收，按时间等而不是按次数。
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.Elapsed < TimeSpan.FromSeconds(20) && editors.Count(item => item.IsAlive) > 1)
         {
+            Thread.Sleep(20);
             Pump();
             GC.Collect();
             GC.WaitForPendingFinalizers();
         }
 
         Assert.True(editors.Count(item => item.IsAlive) <= 1, "关闭的编辑器仍被引用。");
+    });
+
+    [Fact]
+    public void HiddenEditor_ResumesTheAnalysisWhenShownAgain() => RunInSta(() =>
+    {
+        using var editor = new RoslynScriptEditorControl { ScriptText = Source.Replace("var value = 1;", "var value = missing;") };
+        var window = Show(editor);
+        // 还没分析就切走页签，再切回来。
+        window.Content = null;
+        Pump();
+        window.Content = editor;
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.Elapsed < TimeSpan.FromSeconds(30) && editor.CurrentDiagnostics.Count == 0)
+        {
+            Thread.Sleep(20);
+            Pump();
+        }
+        Assert.Contains(editor.CurrentDiagnostics, item => item.Id == "CS0103");
+        window.Close();
     });
 
     [MethodImpl(MethodImplOptions.NoInlining)]
