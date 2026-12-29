@@ -69,6 +69,8 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     private bool _syntaxRunning;
     private bool _runtimeErrorTouched;
     private bool _warmedUp;
+    private bool _paused;
+    private bool _diagnosticsPending;
     private bool _publishingBreakpoints;
     private bool _replacedAll;
     private bool _chordStarted;
@@ -216,13 +218,19 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
             RoslynScriptSettings.Changed += OnSettingsChanged;
             _breakpoints.ShowEnabled();
             ShowBreakpoints();
+            if (!_paused) return;
+            // 切走页签时停下的分析，切回来接着做。
+            _paused = false;
+            ScheduleHighlight();
+            if (_diagnosticsPending) ScheduleDiagnostics();
         };
         Unloaded += (_, _) =>
         {
             RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
             RoslynScriptSettings.Changed -= OnSettingsChanged;
-            ClearCompletionState();
-            _callTip.Hide();
+            // 不显示时不分析；宿主忘了 Dispose 时，计时器和分析也不会拖住已关闭的编辑器。
+            _paused = true;
+            StopBackgroundWork();
         };
     }
 
@@ -822,7 +830,9 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
     public void ScheduleDiagnostics()
     {
         _diagnosticTimer.Stop();
-        if (LiveDiagnosticsEnabled) _diagnosticTimer.Start();
+        if (!LiveDiagnosticsEnabled) return;
+        _diagnosticsPending = true;
+        _diagnosticTimer.Start();
     }
 
     /// <summary>立即分析当前快照并显示错误、警告和概览标记。</summary>
@@ -889,6 +899,7 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _diagnosticRenderer.Set(visible.Where(HasLocation), TextLength);
         _generalDiagnostics = visible.Where(item => !HasLocation(item)).Select(item => item with { Line = 0 }).ToArray();
         _runtimeErrorTouched = false;
+        _diagnosticsPending = false;
         UpdateDiagnosticViews();
         _editor.TextArea.TextView.InvalidateLayer(KnownLayer.Selection);
 
@@ -911,6 +922,12 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _disposed = true;
         RoslynScriptDebugging.BreakpointsChanged -= OnBreakpointsChanged;
         RoslynScriptSettings.Changed -= OnSettingsChanged;
+        StopBackgroundWork();
+        if (_ownsScriptService) _scriptService.Dispose();
+    }
+
+    private void StopBackgroundWork()
+    {
         _highlightTimer.Stop();
         _completionTimer.Stop();
         _diagnosticTimer.Stop();
@@ -921,7 +938,6 @@ public sealed class RoslynScriptEditorControl : UserControl, IDisposable
         _quickInfoCancellation?.Cancel();
         ClearCompletionState();
         _callTip.Hide();
-        if (_ownsScriptService) _scriptService.Dispose();
     }
 
     protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
