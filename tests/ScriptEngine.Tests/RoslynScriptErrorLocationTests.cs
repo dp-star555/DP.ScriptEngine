@@ -13,7 +13,15 @@ public sealed class RoslynScriptErrorLocationTests
     [InlineData("await Task.Yield();\nawait Task.Delay(1, cancellationToken);\nvar sum = int.Parse(\"x\"); // 出错\nreturn sum;")]
     [InlineData("var items = new List<int> { 1, 2 };\nvar all = items.Select(\n    item => item / (index - 5)); // 出错\nreturn all.Sum();")]
     [InlineData("return Deep(3);\nint Deep(int depth)\n{\n    if (depth > 0) return Deep(depth - 1);\n    throw new InvalidOperationException(\"到底\"); // 出错\n}")]
+    [InlineData("if (index == 5)\n    throw new InvalidOperationException(); // 出错\nindex++;\nreturn index;")]
+    [InlineData("if (index == 5)\n    throw new IndexOutOfRangeException(); // 出错\nindex++;\nreturn index;")]
+    [InlineData("if (index == 0)\n    throw new InvalidOperationException();\nindex /= index - 5; // 出错\nreturn index;")]
+#if NETFRAMEWORK
+    // .NET Framework 重新抛出时会把同一个方法里的位置改成 throw 那一行。
+    [InlineData("try { return int.Parse(\"x\"); }\ncatch (FormatException) when (index == 5)\n{\n    throw; // 重新抛出\n}", 4)]
+#else
     [InlineData("try { return int.Parse(\"x\"); }\ncatch (FormatException) when (index == 5)\n{\n    throw; // 重新抛出仍指向最初出错的语句\n}", 1)]
+#endif
     public async Task Find_ReturnsFailingStatement(string body, int? bodyLine = null)
     {
         using var service = new RoslynScriptService();

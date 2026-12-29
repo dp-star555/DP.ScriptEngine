@@ -76,15 +76,17 @@ internal sealed class ScriptEnvironmentSnapshot
             throw new FileNotFoundException($"脚本引用不存在：{missingExplicitPath}", missingExplicitPath);
         if (environment.ValidateReferenceArchitecture)
             ValidateArchitectures(explicitReferencePaths);
-        var resolvedReferencePaths = environment.ResolveReferenceDependencies
-            ? ResolvePrivateDependencies(explicitReferencePaths, platform.Assemblies)
-            : explicitReferencePaths;
-
         var referenceAssemblies = environment.References
             .Where(item => !item.IsDynamic)
             .Concat(new[] { typeof(ICSharpProgram).Assembly, typeof(ValueTask).Assembly })
             .Distinct(AssemblyIdentityComparer.Instance)
             .ToArray();
+        // 主程序提供的 DLL 不再从引用所在的目录里找，那里常有随插件一起复制的另一份。
+        var provided = new HashSet<string>(platform.Assemblies.Keys, StringComparer.OrdinalIgnoreCase);
+        provided.UnionWith(referenceAssemblies.Select(item => item.GetName().Name!));
+        var resolvedReferencePaths = environment.ResolveReferenceDependencies
+            ? ResolvePrivateDependencies(explicitReferencePaths, provided)
+            : explicitReferencePaths;
         var assemblyLocations = referenceAssemblies
             .Select(GetAssemblyLocation)
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -209,7 +211,7 @@ internal sealed class ScriptEnvironmentSnapshot
 
     private static IReadOnlyList<string> ResolvePrivateDependencies(
         IReadOnlyList<string> explicitPaths,
-        IReadOnlyDictionary<string, Lazy<RuntimeReference>> platformAssemblies)
+        HashSet<string> provided)
     {
         var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>(explicitPaths);
@@ -229,7 +231,7 @@ internal sealed class ScriptEnvironmentSnapshot
             if (directory is null) continue;
             foreach (var dependency in info.Dependencies)
             {
-                if (platformAssemblies.ContainsKey(dependency) || resolved.ContainsKey(dependency)) continue;
+                if (provided.Contains(dependency) || resolved.ContainsKey(dependency)) continue;
                 var candidate = Path.Combine(directory, dependency + ".dll");
                 if (File.Exists(candidate)) queue.Enqueue(candidate);
             }

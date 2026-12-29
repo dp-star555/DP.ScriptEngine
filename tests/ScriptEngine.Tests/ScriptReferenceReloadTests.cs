@@ -99,6 +99,36 @@ public sealed class ScriptReferenceReloadTests : IDisposable
     }
 
     [Fact]
+    public async Task DllWithDependency_UnloadsWithoutCrashingTheProcess()
+    {
+        var loaded = new List<WeakReference>();
+        for (var round = 0; round < 40; round++)
+        {
+            var name = _name + round;
+            var core = Build("r" + round, name + "Core", "public static class Core { public static int Value => 1; }");
+            var path = Build("r" + round, name, "public static class Axis { public static int Read() => Core.Value; }", core);
+            await LoadAndCloseAsync(path);
+            loaded.Add(Find(name));
+            loaded.Add(Find(name + "Core"));
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        for (var attempt = 0; attempt < 40 && loaded.Any(item => item.IsAlive); attempt++)
+        {
+            await Task.Delay(20);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.DoesNotContain(loaded, item => item.IsAlive);
+    }
+
+    private static async Task LoadAndCloseAsync(string path)
+    {
+        using var service = new RoslynScriptService();
+        Assert.Equal(1, await RunAsync(service, "one", "Axis.Read()", path));
+    }
+
+    [Fact]
     public async Task UnusedDll_IsUnloaded()
     {
         using var service = new RoslynScriptService();
@@ -157,6 +187,17 @@ public sealed class ScriptReferenceReloadTests : IDisposable
             "one", Program($"return context.GetHostContext<{typeof(HostContract).FullName}>().Value;"), new HostContract(), Environment(copy));
 
         Assert.Equal(7, result.ReturnValue);
+    }
+
+    [Fact]
+    public async Task PluginFolderWithItsOwnCopyOfTheEngine_IsAccepted()
+    {
+        using var service = new RoslynScriptService();
+        var engine = typeof(ICSharpProgram).Assembly.Location;
+        var path = Build("plugin", _name, "public static class Axis { public static string Read() => typeof(ScriptEngine.ICSharpProgram).Name; }", engine);
+        File.Copy(engine, Path.Combine(_root, "plugin", Path.GetFileName(engine)));
+
+        Assert.Equal("ICSharpProgram", await RunAsync(service, "one", "Axis.Read()", path));
     }
 
     private static async Task<object?> RunAsync(RoslynScriptService service, string scriptId, string expression, string path)
