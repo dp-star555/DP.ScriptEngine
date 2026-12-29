@@ -31,7 +31,7 @@ public sealed class ScriptLoopStopTests
         var loop = Array.FindIndex(source.Split('\n'), line => line.Contains("// 死循环")) + 1;
         Assert.NotNull(error);
         Assert.InRange(error!.Line, loop - 1, loop);
-        Assert.Equal(0, ScriptLoopGuard.Pending);
+        AssertNothingPending();
     }
 
     [Fact]
@@ -45,7 +45,7 @@ public sealed class ScriptLoopStopTests
         var result = await service.ExecuteAsync("polite", source, cancellation, null, cancellation.Token);
 
         Assert.Equal(7, result.ReturnValue);
-        Assert.Equal(0, ScriptLoopGuard.Pending);
+        AssertNothingPending();
     }
 
     [Fact]
@@ -95,7 +95,7 @@ public sealed class ScriptLoopStopTests
         foreach (var cancellation in cancellations) cancellation.Cancel();
         foreach (var run in runs) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
 
-        Assert.Equal(0, ScriptLoopGuard.Pending);
+        AssertNothingPending();
     }
 
     [Fact]
@@ -141,22 +141,40 @@ public sealed class ScriptLoopStopTests
         const string body = """
 var log = new List<string>();
 for (int i = 0, j = 9; i < j; i++, j--) if (i == 1) continue; else if (i == 3) break; else log.Add($"{i}{j}");
-foreach (var (key, value) in new Dictionary<string, int> { ["a"] = 1 }) log.Add(key + value);
+foreach (var (key, value) in new[] { ("a", 1) }) log.Add(key + value);
 var n = 0;
 do n++; while (n < 3);
 log.Add(n.ToString());
 outer:
 while (true) { foreach (var x in new[] { 1, 2 }) { if (n++ < 5) goto outer; break; } break; }
-await foreach (var item in Numbers()) log.Add("n" + item);
 log.Add(n.ToString());
 return string.Join(",", log);
-async IAsyncEnumerable<int> Numbers() { for (var k = 0; k < 2; k++) { await Task.Yield(); yield return k; } }
 """;
 
         var result = await service.ExecuteAsync("meaning", Program(body));
 
-        Assert.Equal("09,27,a1,3,n0,n1,6", result.ReturnValue);
+        Assert.Equal("09,27,a1,3,6", result.ReturnValue);
     }
+
+#if !NETFRAMEWORK // .NET Framework 没有 IAsyncEnumerable。
+    [Fact]
+    public async Task GuardedAsyncLoops_KeepTheirMeaning()
+    {
+        using var service = new RoslynScriptService();
+        const string body = """
+var log = new List<string>();
+await foreach (var item in Numbers()) log.Add("n" + item);
+return string.Join(",", log);
+async IAsyncEnumerable<int> Numbers() { for (var k = 0; k < 2; k++) { await Task.Yield(); yield return k; } }
+""";
+
+        Assert.Equal("n0,n1", (await service.ExecuteAsync("meaning", Program(body))).ReturnValue);
+    }
+#endif
+
+    // 计数是进程级的，同时运行的其他用例可能也有正在停止的循环，所以等它归零。
+    private static void AssertNothingPending() =>
+        Assert.True(SpinWait.SpinUntil(() => ScriptLoopGuard.Pending == 0, TimeSpan.FromSeconds(10)));
 
     private static RoslynScriptService CreateService(TimeSpan delay) => new(new RoslynScriptServiceOptions { LoopStopDelay = delay });
 

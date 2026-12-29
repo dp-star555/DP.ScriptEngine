@@ -119,7 +119,7 @@ internal sealed class DebugInstrumentedSource
         return "if(global::ScriptEngine.ScriptBreakpointHook.ShouldBreak(" + literal + "))"
             + "if(global::System.Diagnostics.Debugger.IsAttached)global::System.Diagnostics.Debugger.Break();"
             // Launch 附加成功时自己就会停下；它的返回值不可靠，以是否真的附加上为准。
-            + "else{global::System.Diagnostics.Debugger.Launch();"
+            + "else{if(global::ScriptEngine.ScriptBreakpointHook.CanLaunchDebugger)global::System.Diagnostics.Debugger.Launch();"
             + "if(!global::System.Diagnostics.Debugger.IsAttached)global::ScriptEngine.ScriptBreakpointHook.Suspend(" + literal + ");}";
     }
 

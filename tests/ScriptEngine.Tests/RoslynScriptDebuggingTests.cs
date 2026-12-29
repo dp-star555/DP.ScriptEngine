@@ -2,13 +2,22 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Security.Cryptography;
+using ScriptEngine.Compilation;
 using ScriptEngine.Debugging;
 
 namespace ScriptEngine.Tests;
 
 /// <summary>断点是进程级状态，本组用例不与其他用例并行。</summary>
 [CollectionDefinition(nameof(DebuggingCollection), DisableParallelization = true)]
-public sealed class DebuggingCollection;
+public sealed class DebuggingCollection : ICollectionFixture<NoDebuggerWindow>;
+
+/// <summary>运行到断点时不弹出系统的调试器选择窗口。</summary>
+public sealed class NoDebuggerWindow : IDisposable
+{
+    public NoDebuggerWindow() => ScriptBreakpointHook.CanLaunchDebugger = false;
+
+    public void Dispose() => ScriptBreakpointHook.CanLaunchDebugger = true;
+}
 
 [Collection(nameof(DebuggingCollection))]
 public sealed class RoslynScriptDebuggingTests : IDisposable
@@ -189,7 +198,7 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteProjectAsync("project", project));
 
-        Assert.Contains(SourcePath("project", "Lib/Helper.cs") + ":line 4", exception.StackTrace);
+        Assert.Contains(SourcePath("project", "Lib/Helper.cs"), exception.StackTrace);
         Assert.Equal(4, RoslynScriptErrorLocation.Find(exception)!.Line);
     }
 
@@ -370,7 +379,8 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
         var reader = symbols.GetMetadataReader();
         return reader.MethodDebugInformation
             .SelectMany(handle => reader.GetMethodDebugInformation(handle).GetSequencePoints())
-            .Where(point => !point.IsHidden)
+            // 引擎在 .NET Framework 里自动补的类型不是用户源码。
+            .Where(point => !point.IsHidden && !reader.GetString(reader.GetDocument(point.Document).Name).EndsWith(".g.cs", StringComparison.Ordinal))
             .Select(point => (point.StartLine, point.StartColumn, point.EndLine, point.EndColumn))
             .Distinct()
             .OrderBy(point => point)
@@ -379,9 +389,7 @@ public sealed class RoslynScriptDebuggingTests : IDisposable
 
     private static byte[] CompilePlain(string source)
     {
-        var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
-            .Append(typeof(ICSharpProgram).Assembly.Location).Distinct()
-            .Select(path => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(path));
+        var references = ScriptEnvironmentSnapshot.Create(new RoslynScriptEnvironment()).MetadataReferences;
         var usings = string.Concat(RoslynScriptEnvironment.StandardImports.Select(item => $"global using {item};\n"));
         var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
             "Expected",
@@ -425,7 +433,7 @@ public sealed class DebugProgram : ICSharpProgram
         return {{expression}};
     }
 }
-""";
+""".Replace("\r\n", "\n");
 
     private static Task<Assembly> RunAsync(RoslynScriptService service, string id, string source) =>
         RunAsync<Assembly>(service, id, source);

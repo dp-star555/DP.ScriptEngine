@@ -13,6 +13,7 @@ internal sealed class ScriptReferenceContext : AssemblyLoadContext
 {
     private static readonly object Gate = new();
     private static readonly Dictionary<string, ScriptReferenceContext> Contexts = new(StringComparer.Ordinal);
+    private static readonly List<(WeakReference User, Assembly Dependency)> Retained = new();
     private readonly string _key;
     private readonly RuntimeReference _reference;
     private readonly Dictionary<string, ScriptReferenceContext> _dependencies = new(StringComparer.OrdinalIgnoreCase);
@@ -65,6 +66,8 @@ internal sealed class ScriptReferenceContext : AssemblyLoadContext
                 unused.Add(context);
             }
         }
+        // 先全部登记再卸载：依赖要比用到它的 DLL 晚一步回收。
+        foreach (var context in unused) context.RetainDependencies();
         foreach (var context in unused)
         {
             context._fromMemory?.Unload();
@@ -128,6 +131,37 @@ internal sealed class ScriptReferenceContext : AssemblyLoadContext
             return IsCurrent(assembly)
                 ? assembly
                 : throw new FileLoadException($"加载时 {_reference.Path} 被替换，请重新运行脚本。", _reference.Path);
+        }
+    }
+
+    private Assembly? LoadedAssembly => (_fromMemory ?? this).Assemblies.FirstOrDefault();
+
+    /// <summary>
+    /// 保留依赖的 DLL，直到用到它的 DLL 回收完。.NET 8 在同一次垃圾回收里卸载
+    /// “脚本 → DLL → 依赖的 DLL”这样的一串时，运行时会以 0x80131506 终止整个进程；.NET 10 没有这个问题。
+    /// </summary>
+    private void RetainDependencies()
+    {
+        if (LoadedAssembly is not { } user) return;
+        lock (Retained)
+        {
+            var isSweeping = Retained.Count > 0;
+            foreach (var context in _dependencies.Values)
+                if (context.LoadedAssembly is { } dependency) Retained.Add((new WeakReference(user, trackResurrection: true), dependency));
+            if (!isSweeping && Retained.Count > 0) _ = new RetainedSweeper();
+        }
+    }
+
+    /// <summary>每次垃圾回收后检查一遍，放掉不再需要保留的依赖；全部放掉后停止。</summary>
+    private sealed class RetainedSweeper
+    {
+        ~RetainedSweeper()
+        {
+            lock (Retained)
+            {
+                Retained.RemoveAll(item => !item.User.IsAlive);
+                if (Retained.Count > 0) GC.ReRegisterForFinalize(this);
+            }
         }
     }
 

@@ -67,14 +67,35 @@ public sealed record RoslynScriptErrorLocation(string SourceName, int Line, int 
     {
         for (; exception is not null; exception = exception.InnerException)
         {
-            foreach (var frame in new StackTrace(exception, fNeedFileInfo: false).GetFrames() ?? Array.Empty<StackFrame>())
+            var frames = new StackTrace(exception, fNeedFileInfo: false).GetFrames() ?? Array.Empty<StackFrame>();
+            foreach (var frame in frames)
             {
                 if (frame?.GetMethod() is not { } method || method.Module.Assembly != scriptAssembly) continue;
-                if (ReadSequencePoint(pdb, method.MetadataToken, frame.GetILOffset(), exception is ScriptLoopStoppedException, files, debug) is { } location)
+                if (ReadSequencePoint(pdb, method.MetadataToken, GetOffset(frame, method, exception, frame == frames[0]), exception is ScriptLoopStoppedException, files, debug) is { } location)
                     return location;
             }
         }
         return null;
+    }
+
+    /// <summary>出错的指令位置。</summary>
+    private static int GetOffset(StackFrame frame, MethodBase method, Exception exception, bool isThrowing)
+    {
+        var offset = frame.GetILOffset();
+#if NETFRAMEWORK
+        // .NET Framework 对 throw 语句给出的是下一条指令，正好是后面那条语句的开头；退回到 throw 本身。
+        if (isThrowing && offset > 0 && method.GetMethodBody()?.GetILAsByteArray() is { } code && offset <= code.Length
+            && code[offset - 1] == 0x7A && !IsRaisedByNextStatement())
+            return offset - 1;
+
+        // 空引用、除零这类由运行时报的错也可能出在后面那条语句的开头；紧挨着 throw new 同类异常时才算 throw 的。
+        bool IsRaisedByNextStatement() =>
+            exception is NullReferenceException or ArithmeticException or IndexOutOfRangeException or InvalidCastException
+                or ArrayTypeMismatchException or OutOfMemoryException or TypeInitializationException
+            && !(offset >= 6 && code[offset - 6] == 0x73
+                 && method.Module.ResolveMethod(BitConverter.ToInt32(code, offset - 5)).DeclaringType == exception.GetType());
+#endif
+        return offset;
     }
 
     private static unsafe RoslynScriptErrorLocation? ReadSequencePoint(
